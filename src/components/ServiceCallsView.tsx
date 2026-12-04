@@ -31,13 +31,20 @@ import {
   Filter,
   FileText,
   Link2,
-  Unlink
+  Unlink,
+  Download,
+  Share2,
+  Copy,
+  RefreshCw,
+  Power,
+  ShieldCheck
 } from 'lucide-react';
 import { dataService } from '../services/dataService';
 import { 
   ServiceCall, 
   ServiceCallStatus, 
   ServiceCallPriority, 
+  PublicCallsShareBoard,
   ServiceOrder,
   Client, 
   Address, 
@@ -120,10 +127,8 @@ export default function ServiceCallsView({
   const [isCallAddressDropdownOpen, setIsCallAddressDropdownOpen] = useState(false);
   const callAddressDropdownRef = useRef<HTMLDivElement>(null);
 
-  // Modal de Exclusão Individual e Modal de Limpeza de Abertos
+  // Modal de Exclusão Individual
   const [deleteCallTarget, setDeleteCallTarget] = useState<ServiceCall | null>(null);
-  const [isClearOpenModalOpen, setIsClearOpenModalOpen] = useState(false);
-  const [isClearingOpenCalls, setIsClearingOpenCalls] = useState(false);
 
   // Lightbox in-app para fotos
   const [expandedImageUrl, setExpandedImageUrl] = useState<string | null>(null);
@@ -171,6 +176,20 @@ export default function ServiceCallsView({
   const [isUploadingSlot2, setIsUploadingSlot2] = useState(false);
   const [isUploadingSlot3, setIsUploadingSlot3] = useState(false);
   const [isUploadingSlot4, setIsUploadingSlot4] = useState(false);
+
+  // Estados do Painel Externo Compartilhado para a Diretoria (somente leitura, sem login)
+  const isStaffMember =
+    userRole === UserRole.ADMIN ||
+    userRole === UserRole.ASSISTANT ||
+    userRole === UserRole.SUPPORT;
+  const [isBoardShareModalOpen, setIsBoardShareModalOpen] = useState(false);
+  const [boardShare, setBoardShare] = useState<PublicCallsShareBoard | null>(null);
+  const [boardShareLoading, setBoardShareLoading] = useState(false);
+  const [boardShareSaving, setBoardShareSaving] = useState(false);
+  const [boardShareCopied, setBoardShareCopied] = useState(false);
+  const [boardShareConfirmRegenerate, setBoardShareConfirmRegenerate] = useState(false);
+  const [boardShareError, setBoardShareError] = useState<string | null>(null);
+  const lastBoardSyncSignatureRef = useRef<string>('');
 
   // Filtro de endereços para o autocomplete de preenchimento
   const filteredCallAddresses = useMemo(() => {
@@ -812,25 +831,274 @@ export default function ServiceCallsView({
     }
   };
 
-  // Zerar todos os chamados em aberto (Mantendo os concluídos)
-  const handleClearAllOpenCalls = async () => {
-    setIsClearingOpenCalls(true);
+  // Exportar todos os chamados em formato CSV
+  const handleExportCallsCSV = () => {
+    if (calls.length === 0) return;
+
+    const escapeCsv = (value: unknown) => {
+      const str = String(value ?? '').replace(/\r?\n/g, ' ').trim();
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+
+    const getStatusLabel = (status: ServiceCallStatus | string) => {
+      switch (status) {
+        case ServiceCallStatus.RESOLVED:
+          return 'Resolvido';
+        case ServiceCallStatus.IN_PROGRESS:
+          return 'Em Andamento';
+        case ServiceCallStatus.CANCELLED:
+          return 'Cancelado';
+        default:
+          return 'Pendente';
+      }
+    };
+
+    const formatOpeningDate = (rawCreated: any): string => {
+      if (!rawCreated) return '';
+      let dateObj: Date | null = null;
+      if (typeof rawCreated?.toDate === 'function') {
+        dateObj = rawCreated.toDate();
+      } else if (typeof rawCreated?.seconds === 'number') {
+        dateObj = new Date(rawCreated.seconds * 1000);
+      } else if (typeof rawCreated?._seconds === 'number') {
+        dateObj = new Date(rawCreated._seconds * 1000);
+      } else if (rawCreated instanceof Date) {
+        dateObj = rawCreated;
+      } else if (typeof rawCreated === 'string' || typeof rawCreated === 'number') {
+        const parsed = new Date(rawCreated);
+        if (!Number.isNaN(parsed.getTime())) dateObj = parsed;
+      }
+      if (!dateObj || Number.isNaN(dateObj.getTime())) return '';
+      return format(dateObj, 'dd/MM/yyyy', { locale: ptBR });
+    };
+
+    const resolveRouteNumber = (address?: Address): string => {
+      if (!address?.route) return 'Sem Rota';
+      const normalizedAddressRoute = normalizeRouteKey(address.route);
+      const matchedConfig = routeConfigs.find(
+        rc =>
+          rc.id === address.route ||
+          rc.routeName === address.route ||
+          normalizeRouteKey(rc.routeName || rc.id) === normalizedAddressRoute
+      );
+      if (matchedConfig?.routeNumber?.trim()) {
+        return matchedConfig.routeNumber.trim();
+      }
+      const canonicalRoute = getCanonicalRouteName(address.route, routeConfigs) || address.route;
+      const numericPrefixMatch =
+        canonicalRoute.match(/^(\d+)\s*[-–]/) ||
+        canonicalRoute.match(/^ROTA\s*(\d+)/i);
+      if (numericPrefixMatch?.[1]) {
+        return numericPrefixMatch[1];
+      }
+      return canonicalRoute.trim() || 'Sem Rota';
+    };
+
+    const headers = [
+      'Cliente',
+      'Endereço',
+      'Data de Abertura',
+      'Descrição do Chamado',
+      'Status',
+      'Nº da Rota'
+    ];
+
+    const rows = calls.map(call => {
+      const address = addresses.find(a => a.id === call.addressId);
+      const clientName =
+        call.clientName ||
+        clients.find(c => c.id === call.clientId)?.name ||
+        '';
+      const fallbackAddress = address
+        ? [
+            address.street,
+            address.number ? `Nº ${address.number}` : '',
+            address.complement || '',
+            address.neighborhood || '',
+            address.city || ''
+          ]
+            .filter(Boolean)
+            .join(' - ')
+        : '';
+      const addressText = (call.addressLabel || fallbackAddress || '').trim();
+      const openedAtStr = formatOpeningDate(call.createdAt);
+      const descriptionText = (call.description || '').trim();
+      const statusText = getStatusLabel(call.status);
+      const routeNumber = resolveRouteNumber(address);
+
+      return [
+        escapeCsv(clientName),
+        escapeCsv(addressText),
+        escapeCsv(openedAtStr),
+        escapeCsv(descriptionText),
+        escapeCsv(statusText),
+        escapeCsv(routeNumber)
+      ].join(';');
+    });
+
+    const csvContent = '\uFEFF' + [headers.map(escapeCsv).join(';'), ...rows].join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', `chamados_${format(new Date(), 'yyyy-MM-dd')}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  // Mantém o painel externo da diretoria sincronizado quando há alterações enquanto a equipe está na tela
+  useEffect(() => {
+    if (!isStaffMember || loading || calls.length === 0) return;
+    const signature = [
+      calls.length,
+      ...calls.map(c =>
+        `${c.id}:${c.status}:${c.priority}:${c.isWorkshop ? 1 : 0}:${c.comments?.length || 0}:${c.description || ''}:${c.resolutionNotes || ''}:${c.forecastDate || ''}:${c.linkedOsNumber || ''}:${c.clientName || ''}:${c.addressLabel || ''}`
+      )
+    ].join('|');
+
+    if (signature === lastBoardSyncSignatureRef.current) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const synced = await dataService.syncActivePublicCallsShareIfExists({
+        calls,
+        addresses,
+        clients,
+        routeConfigs,
+        updatedByName: userProfile?.name || userProfile?.email
+      });
+      if (!cancelled && synced) {
+        lastBoardSyncSignatureRef.current = signature;
+      }
+    }, 400);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isStaffMember, loading, calls, addresses, clients, routeConfigs, userProfile]);
+
+  const buildPublicShareUrl = (token: string) => {
+    if (typeof window === 'undefined') return `?chamadosToken=${token}`;
+    return `${window.location.origin}${window.location.pathname}?chamadosToken=${token}`;
+  };
+
+  const openBoardShareModal = async () => {
+    setIsBoardShareModalOpen(true);
+    setBoardShareError(null);
+    setBoardShareCopied(false);
+    setBoardShareConfirmRegenerate(false);
+    setBoardShareLoading(true);
     try {
-      const res = await dataService.clearOpenServiceCalls();
-      setIsClearOpenModalOpen(false);
-      await loadData();
-      setMessage({
-        text: `Limpeza concluída com sucesso! ${res.deleted} chamado(s) em aberto foram excluídos. Todos os chamados concluídos foram mantidos.`,
-        type: 'success'
-      });
+      const active = await dataService.getActivePublicCallsShare();
+      if (active?.token) {
+        const synced = await dataService.createOrSyncPublicCallsShare({
+          token: active.token,
+          enabled: active.enabled,
+          title: active.title,
+          updatedByName: userProfile?.name || userProfile?.email,
+          calls,
+          addresses,
+          clients,
+          routeConfigs
+        });
+        setBoardShare(synced);
+      } else {
+        setBoardShare(null);
+      }
     } catch (err) {
-      console.error('Erro ao limpar chamados em aberto:', err);
-      setMessage({
-        text: 'Ocorreu um erro ao excluir os chamados em aberto.',
-        type: 'error'
-      });
+      console.error('Erro ao carregar link externo da diretoria:', err);
+      setBoardShareError('Não foi possível consultar o status do link compartilhado.');
     } finally {
-      setIsClearingOpenCalls(false);
+      setBoardShareLoading(false);
+    }
+  };
+
+  const handleCreateOrSyncBoardShare = async () => {
+    setBoardShareSaving(true);
+    setBoardShareError(null);
+    try {
+      const result = await dataService.createOrSyncPublicCallsShare({
+        token: boardShare?.token,
+        enabled: boardShare ? boardShare.enabled : true,
+        updatedByName: userProfile?.name || userProfile?.email,
+        calls,
+        addresses,
+        clients,
+        routeConfigs
+      });
+      setBoardShare(result);
+    } catch (err) {
+      console.error('Erro ao gerar/sincronizar link externo:', err);
+      setBoardShareError('Não foi possível gerar ou atualizar o link compartilhado. Tente novamente.');
+    } finally {
+      setBoardShareSaving(false);
+    }
+  };
+
+  const handleToggleBoardShare = async () => {
+    if (!boardShare?.token) return;
+    setBoardShareSaving(true);
+    setBoardShareError(null);
+    try {
+      const updated = await dataService.togglePublicCallsShare(boardShare.token, !boardShare.enabled, {
+        updatedByName: userProfile?.name || userProfile?.email,
+        calls,
+        addresses,
+        clients,
+        routeConfigs
+      });
+      setBoardShare(updated);
+    } catch (err) {
+      console.error('Erro ao alternar status do link externo:', err);
+      setBoardShareError('Não foi possível alterar o status de acesso do link.');
+    } finally {
+      setBoardShareSaving(false);
+    }
+  };
+
+  const handleRegenerateBoardShare = async () => {
+    setBoardShareSaving(true);
+    setBoardShareError(null);
+    try {
+      const regenerated = await dataService.regeneratePublicCallsShare(boardShare?.token || null, {
+        updatedByName: userProfile?.name || userProfile?.email,
+        calls,
+        addresses,
+        clients,
+        routeConfigs
+      });
+      setBoardShare(regenerated);
+      setBoardShareConfirmRegenerate(false);
+      setBoardShareCopied(false);
+    } catch (err) {
+      console.error('Erro ao gerar novo link externo:', err);
+      setBoardShareError('Não foi possível gerar um novo link.');
+    } finally {
+      setBoardShareSaving(false);
+    }
+  };
+
+  const handleCopyBoardShareUrl = async () => {
+    if (!boardShare?.token) return;
+    const url = buildPublicShareUrl(boardShare.token);
+    try {
+      await navigator.clipboard.writeText(url);
+      setBoardShareCopied(true);
+      setTimeout(() => setBoardShareCopied(false), 2500);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = url;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      setBoardShareCopied(true);
+      setTimeout(() => setBoardShareCopied(false), 2500);
     }
   };
 
@@ -1148,18 +1416,29 @@ export default function ServiceCallsView({
             </button>
           )}
 
-          {/* Botão Seguro para Zerar Chamados em Aberto (Pedido do Usuário) */}
-          {(userRole === UserRole.ADMIN || userRole === UserRole.ASSISTANT) && (
+          {isStaffMember && (
             <button
-              onClick={() => setIsClearOpenModalOpen(true)}
-              className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-bold text-xs uppercase tracking-wider py-3 px-4 rounded-2xl transition-all flex items-center gap-2 cursor-pointer shadow-xs"
-              title="Excluir chamados em aberto e manter apenas os concluídos"
+              type="button"
+              onClick={openBoardShareModal}
+              title="Compartilhar tabela externa somente leitura com a diretoria (sem login)"
+              className="bg-white border border-gray-200 text-gray-700 font-bold text-xs uppercase tracking-wider py-3 px-3.5 rounded-2xl transition-all shadow-xs hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 flex items-center gap-1.5 print:hidden cursor-pointer"
             >
-              <RotateCcw className="w-4 h-4 text-amber-700" />
-              <span className="hidden sm:inline">Zerar Abertos ({stats.open + stats.inProgress})</span>
-              <span className="sm:hidden">Zerar</span>
+              <Share2 className="w-4 h-4 text-blue-600" />
+              <span className="hidden sm:inline">Link Diretoria</span>
+              <span className="sm:hidden">Link</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={handleExportCallsCSV}
+            disabled={calls.length === 0}
+            title="Baixar CSV com todos os chamados"
+            className="bg-white border border-gray-200 text-gray-700 font-bold text-xs uppercase tracking-wider py-3 px-3.5 rounded-2xl transition-all shadow-xs hover:bg-emerald-50 hover:border-emerald-200 hover:text-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5 print:hidden cursor-pointer"
+          >
+            <Download className="w-4 h-4 text-emerald-600" />
+            <span>CSV</span>
+          </button>
 
           <button 
             type="button"
@@ -2895,47 +3174,6 @@ export default function ServiceCallsView({
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL DE CONFIRMAÇÃO: ZERAR CHAMADOS EM ABERTO                            */}
-      {/* ========================================================================= */}
-      {isClearOpenModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in">
-          <div className="bg-white rounded-3xl shadow-2xl border border-amber-200 w-full max-w-md overflow-hidden p-6 space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center border border-amber-200">
-              <RotateCcw className="w-6 h-6" />
-            </div>
-            <div>
-              <h4 className="text-lg font-black text-gray-900">Zerar chamados em aberto?</h4>
-              <p className="text-xs text-gray-600 leading-relaxed mt-1">
-                Conforme solicitado, esta ação irá <strong>excluir todos os chamados em aberto e pendentes ({stats.open + stats.inProgress})</strong>, mantendo estritamente os <strong>{stats.resolved} chamados que já foram concluídos/resolvidos</strong> intactos para relatórios.
-              </p>
-            </div>
-            <div className="p-3 bg-amber-50/80 rounded-xl border border-amber-100 text-[11px] text-amber-900 font-medium">
-              ⚠️ Esta operação é irreversível e permitirá recomeçar os cadastros do zero preservando o histórico de atendimentos finalizados.
-            </div>
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setIsClearOpenModalOpen(false)}
-                disabled={isClearingOpenCalls}
-                className="px-4 py-2 text-xs font-bold text-gray-600 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleClearAllOpenCalls}
-                disabled={isClearingOpenCalls}
-                className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md shadow-amber-200 flex items-center gap-1.5 cursor-pointer"
-              >
-                {isClearingOpenCalls ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
-                Confirmar e Zerar Abertos
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
       {/* LIGHTBOX IN-APP PARA VISUALIZAÇÃO DE FOTOS                                */}
       {/* ========================================================================= */}
       {expandedImageUrl && (
@@ -3392,6 +3630,227 @@ export default function ServiceCallsView({
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Compartilhamento Externo Somente Leitura para a Diretoria */}
+      {isBoardShareModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+          onClick={() => setIsBoardShareModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl bg-white rounded-3xl border border-slate-200 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-5 border-b border-slate-100 flex items-start justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+                  <Share2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900">Link Externo para a Diretoria</h3>
+                  <p className="text-xs text-slate-500 font-medium">
+                    Tabela de acompanhamento somente leitura, sem login e sem acesso ao sistema interno.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBoardShareModalOpen(false)}
+                className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                aria-label="Fechar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {boardShareError && (
+                <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{boardShareError}</span>
+                </div>
+              )}
+
+              {boardShareLoading ? (
+                <div className="py-10 flex flex-col items-center justify-center gap-3 text-slate-500">
+                  <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+                  <span className="text-xs font-semibold">Carregando configuração do link...</span>
+                </div>
+              ) : !boardShare ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2 text-xs text-slate-600 leading-relaxed">
+                    <div className="flex items-center gap-2 font-bold text-slate-800">
+                      <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>Como funciona o link compartilhado</span>
+                    </div>
+                    <p>
+                      Gera um endereço exclusivo para a diretoria acompanhar todos os chamados em formato de tabela, com filtros por status, rota e prioridade.
+                    </p>
+                    <p>
+                      Quem abrir o link não precisa fazer login, não consegue editar dados e não tem acesso a nenhum outro módulo do sistema.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleCreateOrSyncBoardShare}
+                    disabled={boardShareSaving}
+                    className="w-full py-3.5 px-5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shadow-sm"
+                  >
+                    {boardShareSaving ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Gerando link...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Share2 className="w-4 h-4" />
+                        <span>Gerar Link Compartilhado</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {/* Status e sincronização */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl bg-slate-50 border border-slate-200/80">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 text-xs font-bold">
+                        <span className={boardShare.enabled ? "text-emerald-700" : "text-amber-700"}>
+                          {boardShare.enabled ? 'Link externo ativo' : 'Link externo pausado'}
+                        </span>
+                        <span className="text-slate-300" aria-hidden="true">·</span>
+                        <span className="text-slate-600 tabular-nums">
+                          {boardShare.totalCalls} chamados publicados
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 tabular-nums">
+                        Atualizado em{' '}
+                        {boardShare.updatedAtIso
+                          ? format(new Date(boardShare.updatedAtIso), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })
+                          : 'agora'}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleBoardShare}
+                      disabled={boardShareSaving}
+                      className={cn(
+                        "px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50",
+                        boardShare.enabled
+                          ? "bg-white border-amber-200 text-amber-700 hover:bg-amber-50"
+                          : "bg-emerald-600 border-emerald-600 text-white hover:bg-emerald-700"
+                      )}
+                    >
+                      <Power className="w-3.5 h-3.5" />
+                      <span>{boardShare.enabled ? 'Pausar acesso' : 'Reativar acesso'}</span>
+                    </button>
+                  </div>
+
+                  {/* URL copiável */}
+                  <div className="space-y-2">
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      Link de visualização externa (somente leitura)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={buildPublicShareUrl(boardShare.token)}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="flex-1 min-w-0 px-3.5 py-2.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl text-slate-700 focus:outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleCopyBoardShareUrl}
+                        className={cn(
+                          "px-4 py-2.5 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer",
+                          boardShareCopied
+                            ? "bg-emerald-600 text-white"
+                            : "bg-blue-600 hover:bg-blue-700 text-white"
+                        )}
+                      >
+                        {boardShareCopied ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Copiado</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copiar</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Ações rápidas */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={buildPublicShareUrl(boardShare.token)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Abrir Painel Externo</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        onClick={handleCreateOrSyncBoardShare}
+                        disabled={boardShareSaving}
+                        className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold transition-colors inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={cn("w-3.5 h-3.5 text-slate-500", boardShareSaving && "animate-spin")} />
+                        <span>Sincronizar Agora</span>
+                      </button>
+                    </div>
+
+                    {!boardShareConfirmRegenerate ? (
+                      <button
+                        type="button"
+                        onClick={() => setBoardShareConfirmRegenerate(true)}
+                        disabled={boardShareSaving}
+                        className="px-3 py-2 rounded-xl text-xs font-semibold text-slate-500 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                      >
+                        Gerar novo link
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleRegenerateBoardShare}
+                          disabled={boardShareSaving}
+                          className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          Confirmar troca
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBoardShareConfirmRegenerate(false)}
+                          className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {boardShareConfirmRegenerate && (
+                    <p className="text-[11px] text-red-600 font-medium">
+                      Ao confirmar, o link anterior deixará de funcionar imediatamente e será substituído por um novo endereço.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

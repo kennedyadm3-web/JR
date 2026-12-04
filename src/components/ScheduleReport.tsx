@@ -389,12 +389,21 @@ export function ScheduleReport({ managerClientId }: { managerClientId?: string }
     );
     const completedAddressIds = new Set(currentMonthCompletedRecords.map(r => r.addressId));
 
-    // Mês anterior (para prioridades):
-    const prevMonthRecords = allRecords.filter(r => r.month === prevMonth);
-    const priorityAddressIds = new Set(
-      prevMonthRecords
-        .filter(r => r.status !== 'completed')
+    // Mês anterior (para prioridades): todo endereço sem manutenção concluída no mês anterior (inclusive nunca realizados)
+    const prevMonthCompletedIds = new Set(
+      allRecords
+        .filter(r => r.month === prevMonth && r.status === 'completed')
         .map(r => r.addressId)
+    );
+    const currentMonthPriorityIds = new Set(
+      allRecords
+        .filter(r => r.month === selectedMonth && r.isPriority)
+        .map(r => r.addressId)
+    );
+    const priorityAddressIds = new Set(
+      clientAddresses
+        .filter(addr => currentMonthPriorityIds.has(addr.id) || !prevMonthCompletedIds.has(addr.id))
+        .map(addr => addr.id)
     );
 
     // Agrupar os endereços do cliente por rota usando chave normalizada e nome canônico
@@ -484,20 +493,20 @@ export function ScheduleReport({ managerClientId }: { managerClientId?: string }
 
       const routeAddressIds = new Set(clientAddressesInRoute.map(a => a.id));
 
-      // Identificar pendências do mês anterior para esta rota
-      const prevPendingAddressIds = new Set(
+      // Identificar endereços concluídos no mês anterior para esta rota
+      const prevCompletedAddressIds = new Set(
         prevRecords
-          .filter(r => r.status !== 'completed' && routeAddressIds.has(r.addressId))
+          .filter(r => r.status === 'completed' && routeAddressIds.has(r.addressId))
           .map(r => r.addressId)
       );
 
       const priorityItems = clientAddressesInRoute
         .filter(addr => {
-          const isPrevPending = prevPendingAddressIds.has(addr.id);
           const currRec = currentRecords.find(r => r.addressId === addr.id);
-          const hasPriorityNote = currRec?.notes?.includes('PRIORIDADE');
-          const isPriority = isPrevPending || hasPriorityNote;
-          
+          const notCompletedPrevMonth = !prevCompletedAddressIds.has(addr.id);
+          const hasPriorityFlag = Boolean(currRec?.isPriority) || Boolean(currRec?.notes?.includes('PRIORIDADE'));
+          const isPriority = notCompletedPrevMonth || hasPriorityFlag;
+
           // Mostrar APENAS os endereços que AINDA FALTAM FAZER (remove os já realizados)
           const isCompleted = currRec?.status === 'completed';
           return isPriority && !isCompleted;

@@ -249,7 +249,45 @@ service cloud.firestore {
       allow write: if isSignedIn() && isAdmin();
     }
 
-    // 24. Technician Connections (Telemetria e teste instantâneo de conexão/ping dos dispositivos dos técnicos)
+    // 24. Technician Connections (Telemetria e teste instantâneo de conexão/ping + resumo diário de consumo dos técnicos)
+    function isValidDailyUsageSummary(u) {
+      return u is map &&
+        u.keys().hasAll([
+          'date',
+          'reads',
+          'writes',
+          'deletes',
+          'queries',
+          'cacheHits',
+          'docBytes',
+          'imageBytes'
+        ]) &&
+        u.keys().hasOnly([
+          'date',
+          'reads',
+          'writes',
+          'deletes',
+          'queries',
+          'cacheHits',
+          'docBytes',
+          'imageBytes',
+          'avgLatencyMs',
+          'topCollection',
+          'reportedAt'
+        ]) &&
+        u.date is string && u.date.size() > 0 && u.date.size() <= 16 &&
+        u.reads is number && u.reads >= 0 && u.reads <= 100000000 &&
+        u.writes is number && u.writes >= 0 && u.writes <= 100000000 &&
+        u.deletes is number && u.deletes >= 0 && u.deletes <= 100000000 &&
+        u.queries is number && u.queries >= 0 && u.queries <= 100000000 &&
+        u.cacheHits is number && u.cacheHits >= 0 && u.cacheHits <= 100000000 &&
+        u.docBytes is number && u.docBytes >= 0 && u.docBytes <= 100000000000 &&
+        u.imageBytes is number && u.imageBytes >= 0 && u.imageBytes <= 100000000000 &&
+        (!('avgLatencyMs' in u) || (u.avgLatencyMs is number && u.avgLatencyMs >= 0 && u.avgLatencyMs <= 600000)) &&
+        (!('topCollection' in u) || (u.topCollection is string && u.topCollection.size() <= 64)) &&
+        (!('reportedAt' in u) || (u.reportedAt is string && u.reportedAt.size() <= 64));
+    }
+
     function isValidTechnicianConnection(data) {
       return data.keys().hasOnly([
         'technicianId',
@@ -267,6 +305,7 @@ service cloud.firestore {
         'deviceInfo',
         'appVersion',
         'platform',
+        'dailyUsage',
         'updatedAt'
       ]) &&
       (!('technicianId' in data) || (data.technicianId is string && data.technicianId.size() <= 128)) &&
@@ -284,6 +323,7 @@ service cloud.firestore {
       (!('deviceInfo' in data) || (data.deviceInfo is string && data.deviceInfo.size() <= 256)) &&
       (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 64)) &&
       (!('platform' in data) || (data.platform is string && data.platform.size() <= 32)) &&
+      (!('dailyUsage' in data) || isValidDailyUsageSummary(data.dailyUsage)) &&
       (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
@@ -295,6 +335,183 @@ service cloud.firestore {
         connectionId.size() <= 128 &&
         isValidTechnicianConnection(request.resource.data);
       allow delete: if isSignedIn() && isAdmin();
+    }
+
+    // 25. Public Calls Share Board (Painel externo somente leitura para a Diretoria via token secreto)
+    function isValidPublicShareToken(id) {
+      return id is string && id.size() >= 24 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPublicCallsShare(data) {
+      return data.keys().hasAll([
+        'enabled',
+        'title',
+        'totalCalls',
+        'openCount',
+        'inProgressCount',
+        'resolvedCount',
+        'cancelledCount',
+        'highPriorityCount',
+        'workshopCount',
+        'items',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'enabled',
+        'title',
+        'updatedAt',
+        'updatedAtIso',
+        'updatedByName',
+        'totalCalls',
+        'openCount',
+        'inProgressCount',
+        'resolvedCount',
+        'cancelledCount',
+        'highPriorityCount',
+        'workshopCount',
+        'items'
+      ]) &&
+      data.enabled is bool &&
+      data.title is string && data.title.size() > 0 && data.title.size() <= 160 &&
+      (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 64)) &&
+      (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 120)) &&
+      data.totalCalls is number && data.totalCalls >= 0 && data.totalCalls <= 100000 &&
+      data.openCount is number && data.openCount >= 0 && data.openCount <= 100000 &&
+      data.inProgressCount is number && data.inProgressCount >= 0 && data.inProgressCount <= 100000 &&
+      data.resolvedCount is number && data.resolvedCount >= 0 && data.resolvedCount <= 100000 &&
+      data.cancelledCount is number && data.cancelledCount >= 0 && data.cancelledCount <= 100000 &&
+      data.highPriorityCount is number && data.highPriorityCount >= 0 && data.highPriorityCount <= 100000 &&
+      data.workshopCount is number && data.workshopCount >= 0 && data.workshopCount <= 100000 &&
+      data.items is list && data.items.size() <= 500 &&
+      (data.items.size() == 0 || data.items[0] is map) &&
+      data.updatedAt == request.time;
+    }
+
+    match /publicCallsShares/{shareToken} {
+      allow get: if isValidPublicShareToken(shareToken) && (
+        (isSignedIn() && isStaff()) ||
+        (resource != null && resource.data.enabled == true)
+      );
+      allow list: if isSignedIn() && isStaff();
+      allow create, update: if isSignedIn() &&
+        isStaff() &&
+        isValidPublicShareToken(shareToken) &&
+        isValidPublicCallsShare(request.resource.data);
+      allow delete: if isSignedIn() && isStaff() && isValidPublicShareToken(shareToken);
+    }
+
+    // 26. Technical Reports (Laudos Técnicos gerados a partir de Ordens de Serviço)
+    function isValidTechnicalReportId(id) {
+      return id is string && id.size() > 0 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTechnicalReport(data) {
+      return data.keys().hasAll([
+        'serviceOrderId',
+        'osNumber',
+        'clientId',
+        'clientName',
+        'addressLabel',
+        'defectPresented',
+        'inspectionPerformed',
+        'recommendedSolution',
+        'issueDate',
+        'photos',
+        'technicianNames',
+        'coordinatorName',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'serviceOrderId',
+        'osNumber',
+        'externalOs',
+        'serviceCompany',
+        'clientId',
+        'clientName',
+        'clientCnpj',
+        'addressId',
+        'addressLabel',
+        'equipmentId',
+        'equipmentName',
+        'equipmentBrand',
+        'equipmentBtus',
+        'equipmentSector',
+        'equipmentPatrimony',
+        'verdict',
+        'defectPresented',
+        'inspectionPerformed',
+        'recommendedSolution',
+        'issueDate',
+        'photos',
+        'technicianNames',
+        'techSignature',
+        'authenticatedTeam',
+        'clientRepresentative',
+        'clientRepresentativeMatricula',
+        'clientRepresentativeRole',
+        'clientSignature',
+        'clientSignatureDate',
+        'coordinatorName',
+        'coordinatorRole',
+        'coordinatorSignature',
+        'engineerName',
+        'engineerTitle',
+        'engineerCrea',
+        'createdByName',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.serviceOrderId is string && data.serviceOrderId.size() > 0 && data.serviceOrderId.size() <= 128 &&
+      data.osNumber is string && data.osNumber.size() > 0 && data.osNumber.size() <= 64 &&
+      (!('externalOs' in data) || (data.externalOs is string && data.externalOs.size() <= 64)) &&
+      (!('serviceCompany' in data) || (data.serviceCompany is string && data.serviceCompany.size() <= 64)) &&
+      data.clientId is string && data.clientId.size() > 0 && data.clientId.size() <= 128 &&
+      data.clientName is string && data.clientName.size() > 0 && data.clientName.size() <= 200 &&
+      (!('clientCnpj' in data) || (data.clientCnpj is string && data.clientCnpj.size() <= 40)) &&
+      (!('addressId' in data) || (data.addressId is string && data.addressId.size() <= 128)) &&
+      data.addressLabel is string && data.addressLabel.size() <= 300 &&
+      (!('equipmentId' in data) || (data.equipmentId is string && data.equipmentId.size() <= 128)) &&
+      (!('equipmentName' in data) || (data.equipmentName is string && data.equipmentName.size() <= 160)) &&
+      (!('equipmentBrand' in data) || (data.equipmentBrand is string && data.equipmentBrand.size() <= 120)) &&
+      (!('equipmentBtus' in data) || (data.equipmentBtus is string && data.equipmentBtus.size() <= 64)) &&
+      (!('equipmentSector' in data) || (data.equipmentSector is string && data.equipmentSector.size() <= 160)) &&
+      (!('equipmentPatrimony' in data) || (data.equipmentPatrimony is string && data.equipmentPatrimony.size() <= 80)) &&
+      (!('verdict' in data) || (data.verdict is string && data.verdict.size() <= 200)) &&
+      data.defectPresented is string && data.defectPresented.size() <= 4000 &&
+      data.inspectionPerformed is string && data.inspectionPerformed.size() <= 4000 &&
+      data.recommendedSolution is string && data.recommendedSolution.size() <= 4000 &&
+      data.issueDate is string && data.issueDate.size() <= 32 &&
+      data.photos is list && data.photos.size() <= 8 &&
+      (data.photos.size() == 0 || data.photos[0] is map) &&
+      data.technicianNames is string && data.technicianNames.size() <= 240 &&
+      (!('techSignature' in data) || (data.techSignature is string && data.techSignature.size() <= 200000)) &&
+      (!('authenticatedTeam' in data) || (data.authenticatedTeam is string && data.authenticatedTeam.size() <= 500)) &&
+      (!('clientRepresentative' in data) || (data.clientRepresentative is string && data.clientRepresentative.size() <= 160)) &&
+      (!('clientRepresentativeMatricula' in data) || (data.clientRepresentativeMatricula is string && data.clientRepresentativeMatricula.size() <= 80)) &&
+      (!('clientRepresentativeRole' in data) || (data.clientRepresentativeRole is string && data.clientRepresentativeRole.size() <= 120)) &&
+      (!('clientSignature' in data) || (data.clientSignature is string && data.clientSignature.size() <= 200000)) &&
+      (!('clientSignatureDate' in data) || (data.clientSignatureDate is string && data.clientSignatureDate.size() <= 64)) &&
+      data.coordinatorName is string && data.coordinatorName.size() <= 160 &&
+      (!('coordinatorRole' in data) || (data.coordinatorRole is string && data.coordinatorRole.size() <= 120)) &&
+      (!('coordinatorSignature' in data) || (data.coordinatorSignature is string && data.coordinatorSignature.size() <= 200000)) &&
+      (!('engineerName' in data) || (data.engineerName is string && data.engineerName.size() <= 160)) &&
+      (!('engineerTitle' in data) || (data.engineerTitle is string && data.engineerTitle.size() <= 120)) &&
+      (!('engineerCrea' in data) || (data.engineerCrea is string && data.engineerCrea.size() <= 80)) &&
+      (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 120)) &&
+      data.updatedAt == request.time;
+    }
+
+    match /technicalReports/{reportId} {
+      allow read: if isSignedIn() && (
+        isStaff() ||
+        isTechnician() ||
+        (isManager() && resource != null && getUserData().clientId == resource.data.clientId)
+      );
+      allow create, update: if isSignedIn() &&
+        isStaff() &&
+        isValidTechnicalReportId(reportId) &&
+        isValidTechnicalReport(request.resource.data);
+      allow delete: if isSignedIn() && (isAdmin() || isAssistant()) && isValidTechnicalReportId(reportId);
     }
   }
 }

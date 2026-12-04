@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   Calendar as CalendarIcon, 
   MapPin, 
@@ -347,6 +348,7 @@ const RouteTableRow = ({
                 onSetFinancials(name, { routeAttachmentUrl: val });
               }} 
               compact={true}
+              readOnly={isReadOnly}
             />
 
             <button
@@ -532,6 +534,50 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
     }
   }, [addressSelectionModal.isOpen]);
   const [routeControlPrintModalOpen, setRouteControlPrintModalOpen] = useState(false);
+  const [isPrintingCalendarOnly, setIsPrintingCalendarOnly] = useState(false);
+
+  useEffect(() => {
+    if (!isPrintingCalendarOnly) {
+      document.body.classList.remove('printing-travel-calendar-only');
+      return;
+    }
+
+    document.body.classList.add('printing-travel-calendar-only');
+
+    const cleanup = () => {
+      document.body.classList.remove('printing-travel-calendar-only');
+      setIsPrintingCalendarOnly(false);
+    };
+
+    window.addEventListener('afterprint', cleanup);
+    const mediaQuery = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('print') : null;
+    const handleMediaChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) cleanup();
+    };
+    if (mediaQuery?.addEventListener) {
+      mediaQuery.addEventListener('change', handleMediaChange);
+    }
+
+    const timer = window.setTimeout(() => {
+      window.focus();
+      window.print();
+    }, 150);
+
+    return () => {
+      window.clearTimeout(timer);
+      document.body.classList.remove('printing-travel-calendar-only');
+      window.removeEventListener('afterprint', cleanup);
+      if (mediaQuery?.removeEventListener) {
+        mediaQuery.removeEventListener('change', handleMediaChange);
+      }
+    };
+  }, [isPrintingCalendarOnly]);
+
+  const handlePrintCalendarOnly = () => {
+    setRouteControlPrintModalOpen(false);
+    document.body.classList.add('printing-travel-calendar-only');
+    setIsPrintingCalendarOnly(true);
+  };
 
   const [modalCostItems, setModalCostItems] = useState<RouteCostItem[]>([]);
   const [newItemDesc, setNewItemDesc] = useState('');
@@ -2531,12 +2577,22 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
   ];
 
   // Calendar logic
-  const { daysInMonth, paddingDays } = useMemo(() => {
+  const { daysInMonth, paddingDays, calendarWeeks } = useMemo(() => {
     const start = startOfMonth(new Date(month + '-02'));
     const end = endOfMonth(start);
     const days = eachDayOfInterval({ start, end });
     const padding = start.getDay(); // 0 for Sunday, 1 for Monday...
-    return { daysInMonth: days, paddingDays: padding };
+    const trailing = (7 - ((padding + days.length) % 7)) % 7;
+    const allCells: Array<Date | null> = [
+      ...Array.from({ length: padding }, () => null),
+      ...days,
+      ...Array.from({ length: trailing }, () => null),
+    ];
+    const weeks: Array<Array<Date | null>> = [];
+    for (let i = 0; i < allCells.length; i += 7) {
+      weeks.push(allCells.slice(i, i + 7));
+    }
+    return { daysInMonth: days, paddingDays: padding, calendarWeeks: weeks };
   }, [month]);
 
   return (
@@ -2592,7 +2648,7 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
         <TechExpensesView userRole={userRole} userProfile={userProfile} />
       ) : (
         <div>
-          <div className={cn("space-y-6", (addressSelectionModal.isOpen || routeControlPrintModalOpen) ? "print:hidden" : "")}>
+          <div className={cn("space-y-6", (addressSelectionModal.isOpen || routeControlPrintModalOpen || isPrintingCalendarOnly) ? "print:hidden" : "")}>
       {/* Executive Command Header & Financial Overview */}
       <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs p-4 space-y-4">
         {/* Row 1: Title, Controls & Action Toolbar */}
@@ -2692,7 +2748,10 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
 
             <button 
               type="button"
-              onClick={() => setRouteControlPrintModalOpen(true)}
+              onClick={() => {
+                setIsPrintingCalendarOnly(false);
+                setRouteControlPrintModalOpen(true);
+              }}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 rounded-xl text-xs font-extrabold transition-all cursor-pointer"
             >
               <ListChecks className="w-3.5 h-3.5" />
@@ -2701,12 +2760,28 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
 
             <button 
               type="button"
+              onClick={handlePrintCalendarOnly}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 rounded-xl text-xs font-extrabold transition-all cursor-pointer"
+              title="Imprimir somente o calendário completo de rotas (A4 Paisagem)"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Imprimir Calendário</span>
+            </button>
+
+            <button 
+              type="button"
               onClick={() => { 
+                  if (viewMode === 'calendar') {
+                    handlePrintCalendarOnly();
+                    return;
+                  }
+                  setIsPrintingCalendarOnly(false);
+                  document.body.classList.remove('printing-travel-calendar-only');
                   window.focus(); 
                   setTimeout(() => window.print(), 200); 
               }}
               className="p-1.5 bg-white border border-slate-200 rounded-xl text-slate-600 hover:bg-slate-50 transition-all cursor-pointer"
-              title="Imprimir visualização"
+              title={viewMode === 'calendar' ? "Imprimir somente o calendário" : "Imprimir visualização"}
             >
               <Printer className="w-3.5 h-3.5" />
             </button>
@@ -3129,6 +3204,23 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
         )
       ) : (
         <div className="bg-white border border-gray-200 rounded-2xl overflow-hidden shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-gray-100 bg-slate-50/70 print:hidden">
+            <div className="flex items-center gap-2">
+              <CalendarDays className="w-4 h-4 text-blue-600" />
+              <span className="text-xs font-black uppercase tracking-wider text-slate-800">
+                Calendário de Rotas — {format(parseISO(month + '-01'), 'MMMM / yyyy', { locale: ptBR })}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handlePrintCalendarOnly}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold transition-all shadow-xs cursor-pointer"
+              title="Imprimir somente o calendário completo de rotas de viagem (A4 Paisagem)"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Imprimir Calendário</span>
+            </button>
+          </div>
           <div className="grid grid-cols-7 border-b border-gray-100">
             {['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'].map(d => (
               <div key={d} className="py-3 text-center text-[10px] font-black text-gray-400 uppercase tracking-widest bg-gray-50/50">
@@ -5174,6 +5266,217 @@ export default function RoutePlanningView({ userRole, userProfile }: RoutePlanni
         </div>
       )}
         </div>
+      )}
+      {isPrintingCalendarOnly && typeof document !== 'undefined' && createPortal(
+        <div id="travel-routes-calendar-print-root">
+          <style>{`
+            @media screen {
+              #travel-routes-calendar-print-root {
+                display: none !important;
+              }
+            }
+            @media print {
+              @page {
+                size: A4 landscape;
+                margin: 7mm;
+              }
+              html, body {
+                width: 100% !important;
+                height: auto !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                background: #ffffff !important;
+                overflow: visible !important;
+              }
+              body > *:not(#travel-routes-calendar-print-root) {
+                display: none !important;
+              }
+              #travel-routes-calendar-print-root {
+                display: block !important;
+                position: static !important;
+                width: 100% !important;
+                background: #ffffff !important;
+                color: #0f172a !important;
+                font-family: 'Inter', Arial, sans-serif !important;
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+              }
+              #travel-routes-calendar-print-root * {
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+              }
+              .travel-calendar-print-table {
+                width: 100% !important;
+                table-layout: fixed !important;
+                border-collapse: collapse !important;
+              }
+              .travel-calendar-print-table th,
+              .travel-calendar-print-table td {
+                border: 1px solid #cbd5e1 !important;
+                vertical-align: top !important;
+              }
+              .travel-calendar-print-table tr {
+                page-break-inside: avoid !important;
+                break-inside: avoid !important;
+              }
+            }
+          `}</style>
+
+          {/* Título mínimo de identificação do mês acima do calendário */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+            <div style={{ fontSize: '13px', fontWeight: 900, letterSpacing: '0.02em', color: '#0f172a', textTransform: 'uppercase' }}>
+              Calendário de Rotas de Viagem — {format(parseISO(month + '-01'), 'MMMM / yyyy', { locale: ptBR })}
+            </div>
+            <div style={{ fontSize: '9px', fontWeight: 600, color: '#64748b' }}>
+              {format(new Date(), 'dd/MM/yyyy HH:mm')}
+            </div>
+          </div>
+
+          {/* Grade completa do mês (7 colunas fixas, todas as semanas) */}
+          <table className="travel-calendar-print-table">
+            <thead>
+              <tr>
+                {['DOMINGO', 'SEGUNDA', 'TERÇA', 'QUARTA', 'QUINTA', 'SEXTA', 'SÁBADO'].map((dayLabel) => (
+                  <th
+                    key={dayLabel}
+                    style={{
+                      width: '14.2857%',
+                      backgroundColor: '#f1f5f9',
+                      color: '#334155',
+                      fontSize: '9.5px',
+                      fontWeight: 900,
+                      letterSpacing: '0.06em',
+                      textAlign: 'center',
+                      padding: '5px 4px',
+                    }}
+                  >
+                    {dayLabel}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {calendarWeeks.map((week, weekIdx) => (
+                <tr key={`print-week-${weekIdx}`}>
+                  {week.map((day, dayIdx) => {
+                    const cellHeight =
+                      calendarWeeks.length >= 6 ? '27mm' : calendarWeeks.length === 5 ? '32mm' : '39mm';
+
+                    if (!day) {
+                      return (
+                        <td
+                          key={`print-empty-${weekIdx}-${dayIdx}`}
+                          style={{
+                            height: cellHeight,
+                            backgroundColor: '#f8fafc',
+                            padding: '4px',
+                          }}
+                        />
+                      );
+                    }
+
+                    const dateStr = format(day, 'yyyy-MM-dd');
+                    const routesToday = displayRoutes.filter(([_, data]) => {
+                      if (!data.plannedDate) return false;
+                      const start = parseISO(data.plannedDate);
+                      const end = data.returnDate ? parseISO(data.returnDate) : start;
+                      try {
+                        return isWithinInterval(day, { start, end });
+                      } catch {
+                        return isSameDay(day, start);
+                      }
+                    });
+
+                    const isWeekend = dayIdx === 0 || dayIdx === 6;
+
+                    return (
+                      <td
+                        key={`print-day-${dateStr}`}
+                        style={{
+                          height: cellHeight,
+                          backgroundColor: isWeekend ? '#fafbfd' : '#ffffff',
+                          padding: '4px 5px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                          <span style={{ fontSize: '10.5px', fontWeight: 800, color: '#0f172a' }}>
+                            {format(day, 'd')}
+                          </span>
+                          {routesToday.length > 0 && (
+                            <span style={{ fontSize: '8px', fontWeight: 700, color: '#64748b' }}>
+                              {routesToday.length} {routesToday.length === 1 ? 'rota' : 'rotas'}
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                          {routesToday.map(([name, data]) => {
+                            const accentColor =
+                              data.routeColor ||
+                              (data.status === 'completed'
+                                ? '#059669'
+                                : data.status === 'partial'
+                                ? '#d97706'
+                                : '#2563eb');
+                            const bgColor = data.routeColor
+                              ? `${data.routeColor}18`
+                              : data.status === 'completed'
+                              ? '#ecfdf5'
+                              : data.status === 'partial'
+                              ? '#fffbeb'
+                              : '#eff6ff';
+                            const borderColor = data.routeColor
+                              ? `${data.routeColor}55`
+                              : data.status === 'completed'
+                              ? '#a7f3d0'
+                              : data.status === 'partial'
+                              ? '#fde68a'
+                              : '#bfdbfe';
+                            const techNames = [data.config?.technician1, data.config?.technician2]
+                              .filter(Boolean)
+                              .join(' / ');
+
+                            return (
+                              <div
+                                key={name}
+                                style={{
+                                  backgroundColor: bgColor,
+                                  border: `1px solid ${borderColor}`,
+                                  borderLeft: `3px solid ${accentColor}`,
+                                  borderRadius: '4px',
+                                  padding: '2.5px 4px',
+                                  color: '#0f172a',
+                                }}
+                              >
+                                <div style={{ fontSize: '8.5px', fontWeight: 800, lineHeight: 1.2, color: accentColor, wordBreak: 'break-word', whiteSpace: 'normal' }}>
+                                  {name}
+                                </div>
+                                {techNames && (
+                                  <div style={{ fontSize: '7.5px', fontWeight: 600, lineHeight: 1.15, color: '#475569', marginTop: '1px', wordBreak: 'break-word', whiteSpace: 'normal' }}>
+                                    {techNames}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          {/* Rodapé compacto */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '6px', fontSize: '8.5px', fontWeight: 600, color: '#64748b' }}>
+            <span>
+              Rotas programadas no calendário: {displayRoutes.filter(([_, data]) => Boolean(data.plannedDate)).length}
+            </span>
+            <span>Le Frio Refrigeração • Cronograma de Rotas de Viagem</span>
+          </div>
+        </div>,
+        document.body
       )}
     </div>
   );

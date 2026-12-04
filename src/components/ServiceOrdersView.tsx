@@ -6,14 +6,16 @@ import {
   AlertCircle, AlertTriangle, DollarSign, Image as ImageIcon, CheckCircle2, Check,
   Trash, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ListPlus, Receipt, Eye, TrendingUp, BarChart2, PieChart as PieChartIcon, Download, Sparkles, FileSpreadsheet,
   Wrench, RotateCcw, XCircle, Ban, Folder, Lock, Unlock, ClipboardCheck, Inbox, Clock, Send, ArrowRight, Zap,
-  Maximize2, Minimize2, Smartphone, Layers, Droplets, Loader2
+  Maximize2, Minimize2, Smartphone, Layers, Droplets, Loader2, FileCheck2
 } from 'lucide-react';
-import { cn, generateInitialOsNumber, sortOrdersByCreationDateDesc } from '../lib/utils';
+import { cn, generateInitialOsNumber, sortOrdersByCreationDateDesc, parseFlexibleDate, normalizeText } from '../lib/utils';
 import { buildTechnicianIndex, normalizeTechString, isStaffName } from '../lib/technicianIndex';
 import { dataService } from '../services/dataService';
 import { CompanyLogo, getCompanyConfigFromCache } from './CompanyLogo';
 import { Client, Address, Equipment, Technician, ServiceOrder, ServiceOrderItem, UserRole, ServiceOrderSettings, ServiceCompanyConfig, ServiceCatalogItem, ClientPriceOverride, MaintenanceRecord, JettingControl, MaintenanceStatus, TechOSDraft, ServiceCall, ServiceCallStatus } from '../types';
 import { ImageUploader } from './ImageUploader';
+import { TechnicalReportModal, TechnicalReportSourceOrderData } from './TechnicalReportModal';
+import { TechnicalReportsTab } from './TechnicalReportsTab';
 const JettingControlCenter = React.lazy(() =>
   import('./JettingControlCenter').then((m) => ({ default: m.JettingControlCenter }))
 );
@@ -573,17 +575,22 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
   const [loadError, setLoadError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [activeExactSearch, setActiveExactSearch] = useState('');
+  const [activeSearchAddressId, setActiveSearchAddressId] = useState<string | null>(null);
+  const [isSearchSuggestionsOpen, setIsSearchSuggestionsOpen] = useState(false);
   const [isSearchingExact, setIsSearchingExact] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [startDateFilter, setStartDateFilter] = useState('');
   const [endDateFilter, setEndDateFilter] = useState('');
-  const [activeTab, setActiveTab] = useState<'list' | 'reports' | 'jetting'>('list');
+  const [activeTab, setActiveTab] = useState<'list' | 'reports' | 'jetting' | 'laudos'>('list');
+  const [isLaudoModalMode, setIsLaudoModalMode] = useState(false);
+  const [laudosRefreshTrigger, setLaudosRefreshTrigger] = useState(0);
 
   // Paginação sob demanda no Firestore (carrega 25 últimas O.S. na página 1 e carrega próximas páginas conforme o usuário avança)
   const [paginationMode, setPaginationMode] = useState<'cursor' | 'filtered_all' | 'exact_search'>('cursor');
   const [serverTotalOrders, setServerTotalOrders] = useState<number | null>(null);
   const [serverWorkshopOrders, setServerWorkshopOrders] = useState<number | null>(null);
   const [isLoadingPage, setIsLoadingPage] = useState(false);
+  const [isFilteringList, setIsFilteringList] = useState(false);
   const [hasMorePages, setHasMorePages] = useState(false);
   const [loadedPagesCount, setLoadedPagesCount] = useState(0);
   const pagesCacheRef = useRef<Record<number, { orders: ServiceOrder[]; lastDoc: any; hasMore: boolean }>>({});
@@ -663,6 +670,11 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
   
   // Controle de Modais / Form
   const [isFormOpen, setIsFormOpen] = useState(false);
+  useEffect(() => {
+    if (!isFormOpen) {
+      setIsLaudoModalMode(false);
+    }
+  }, [isFormOpen]);
   const [isPrintPreviewOpen, setIsPrintPreviewOpen] = useState(false);
   const [selectedOrder, setSelectedOrder] = useState<ServiceOrder | null>(null);
   const [isHydratingMedia, setIsHydratingMedia] = useState(false);
@@ -761,6 +773,9 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
   const [isSaving, setIsSaving] = useState(false);
   const [isSavingNext, setIsSavingNext] = useState(false);
   const [nextOsFeedback, setNextOsFeedback] = useState<{ osNumber: string; count: number } | null>(null);
+  const [isReopenConfirmOpen, setIsReopenConfirmOpen] = useState(false);
+  const [isReopeningOrder, setIsReopeningOrder] = useState(false);
+  const [reopenFeedback, setReopenFeedback] = useState<string | null>(null);
   const formScrollContainerRef = useRef<HTMLFormElement | null>(null);
   
   // State do Formulário
@@ -1293,7 +1308,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       case 'cancelada':
         return 'Cancelada';
       default:
-        return status ? status.replace('_', ' ') : '-';
+        return status ? String(status).replace('_', ' ') : '-';
     }
   };
 
@@ -1327,16 +1342,43 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
 
   // Normalização estritamente em memória (sem disparar updateServiceOrder nem invalidar o cache durante a leitura)
   const normalizeOrdersInMemory = (ordersList: ServiceOrder[]): ServiceOrder[] => {
-    return ordersList.map(raw => {
-      let normalized = raw;
-      if (!raw.adminFinalized && raw.status === 'finalizada') {
-        normalized = { ...raw, status: 'aberta', techFinalized: true };
+    return (ordersList || []).filter(Boolean).map(raw => {
+      let normalized: ServiceOrder = { ...raw };
+
+      const rawStatus = String(normalized.status || '')
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[\s-]+/g, '_');
+
+      if (!rawStatus || rawStatus === 'aberta' || rawStatus === 'aberto' || rawStatus === 'em_aberto') {
+        normalized.status = 'aberta';
+      } else if (rawStatus === 'em_andamento' || rawStatus === 'andamento') {
+        normalized.status = 'em_andamento';
+      } else if (rawStatus === 'pre_finalizada' || rawStatus === 'prefinalizada') {
+        normalized.status = 'pre_finalizada';
+      } else if (rawStatus === 'finalizada' || rawStatus === 'finalizado' || rawStatus === 'concluida' || rawStatus === 'concluido') {
+        normalized.status = 'finalizada';
+      } else if (rawStatus === 'cancelada' || rawStatus === 'cancelado') {
+        normalized.status = 'cancelada';
+      } else {
+        normalized.status = 'aberta';
       }
 
-      if (normalized.products && normalized.products.length > 0) {
+      if (!normalized.adminFinalized && normalized.status === 'finalizada') {
+        normalized = { ...normalized, status: 'aberta', techFinalized: true };
+      }
+
+      const safeServices = Array.isArray(normalized.services) ? normalized.services : [];
+      const safeProducts = Array.isArray(normalized.products) ? normalized.products : [];
+      normalized.services = safeServices;
+      normalized.products = safeProducts;
+
+      if (safeProducts.length > 0) {
         let orderChanged = false;
-        const fixedProducts = normalized.products.map(p => {
-          if (p.code === '336' && (p.discountPercent === 74.61 || p.totalValue === 21.66 || p.totalValue === 10.83 || (p.discountPercent && p.discountPercent > 0))) {
+        const fixedProducts = safeProducts.map(p => {
+          if (p && p.code === '336' && (p.discountPercent === 74.61 || p.totalValue === 21.66 || p.totalValue === 10.83 || (p.discountPercent && p.discountPercent > 0))) {
             const pQty = typeof p.quantity === 'number' ? p.quantity : (parseFloat(String(p.quantity).replace(',', '.')) || 0);
             const pUnit = typeof p.unitValue === 'number' ? p.unitValue : (parseFloat(String(p.unitValue).replace(',', '.')) || 42.65);
             orderChanged = true;
@@ -1345,11 +1387,23 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
           return p;
         });
         if (orderChanged) {
-          const sTotal = (normalized.services || []).reduce((sum, item) => sum + (Number(item.totalValue) || 0), 0);
-          const pTotal = fixedProducts.reduce((sum, item) => sum + (Number(item.totalValue) || 0), 0);
+          const sTotal = safeServices.reduce((sum, item) => sum + (Number(item?.totalValue) || 0), 0);
+          const pTotal = fixedProducts.reduce((sum, item) => sum + (Number(item?.totalValue) || 0), 0);
           normalized = { ...normalized, products: fixedProducts, totalValue: Number((sTotal + pTotal).toFixed(2)) };
         }
       }
+
+      const parsedTotal = typeof normalized.totalValue === 'number'
+        ? normalized.totalValue
+        : Number(String(normalized.totalValue ?? '').replace(',', '.'));
+      if (!Number.isFinite(parsedTotal)) {
+        const sTotal = safeServices.reduce((sum, item) => sum + (Number(item?.totalValue) || 0), 0);
+        const pTotal = (normalized.products || []).reduce((sum, item) => sum + (Number(item?.totalValue) || 0), 0);
+        normalized.totalValue = Number((sTotal + pTotal).toFixed(2)) || 0;
+      } else {
+        normalized.totalValue = parsedTotal;
+      }
+
       return normalized;
     });
   };
@@ -1504,14 +1558,25 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       setCurrentPage(targetPage);
       setHasMorePages(cached.hasMore);
       setLoadError(null);
+      setIsFilteringList(false);
       return;
     }
+
+    const hasAnyListFilter = Boolean(
+      managerClientId ||
+      (effStatus && effStatus !== 'all') ||
+      effWorkshop ||
+      effStart ||
+      effEnd
+    );
 
     setLoadError(null);
     if (orders.length === 0 && targetPage === 1) {
       setLoading(true);
     } else if (targetPage > 1) {
       setIsLoadingPage(true);
+    } else if (hasAnyListFilter || paginationMode !== 'cursor') {
+      setIsFilteringList(true);
     } else {
       setIsRefreshing(true);
     }
@@ -1529,13 +1594,6 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
 
     try {
       // Avança passo a passo a partir da última página carregada caso o usuário pule mais de 1 página no modo cursor
-      const hasAnyListFilter = Boolean(
-        managerClientId ||
-        (effStatus && effStatus !== 'all') ||
-        effWorkshop ||
-        effStart ||
-        effEnd
-      );
 
       if (!hasAnyListFilter && targetPage > 1) {
         let highestLoaded = 0;
@@ -1582,7 +1640,8 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
           lastDoc: null,
           status: effStatus,
           workshopOnly: effWorkshop,
-          hasDateFilter: Boolean(effStart || effEnd)
+          hasDateFilter: Boolean(effStart || effEnd),
+          forceRefresh
         });
         if (reqId !== pageRequestCounterRef.current) return;
 
@@ -1619,20 +1678,91 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
         setLoading(false);
         setIsRefreshing(false);
         setIsLoadingPage(false);
+        setIsFilteringList(false);
       }
     }
 
     await Promise.allSettled([auxiliaryPromise, countsPromise]);
   };
 
-  // Busca exata pelo número da O.S. (disparada SOMENTE ao pressionar Enter ou clicar em Buscar)
-  const handleExactSearchSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const trimmed = searchTerm.trim();
+  // Formata texto pesquisável de um endereço cadastrado
+  const getAddressSearchableText = (addr: Address): string => {
+    const clientObj = clients.find(c => c.id === addr.clientId);
+    return normalizeText(
+      [
+        addr.street,
+        addr.number,
+        addr.complement,
+        addr.neighborhood,
+        addr.city,
+        addr.state,
+        addr.cep,
+        clientObj?.name
+      ]
+        .filter(Boolean)
+        .join(' ')
+    );
+  };
 
-    // Se o usuário apagou o texto e apertou Enter, volta para a listagem paginada das 25 últimas O.S.
-    if (!trimmed) {
+  // Sugestões rápidas de endereços conforme o usuário digita na barra de busca principal
+  const searchAddressSuggestions = useMemo(() => {
+    const trimmed = searchTerm.trim();
+    const normQuery = normalizeText(trimmed);
+    if (normQuery.length < 2 || addresses.length === 0) return [];
+
+    const tokens = normQuery.split(' ').filter(Boolean);
+    if (tokens.length === 0) return [];
+
+    const matches: { address: Address; clientName: string; label: string }[] = [];
+    for (const addr of addresses) {
+      const addrOnlyNorm = normalizeText(
+        [addr.street, addr.number, addr.complement, addr.neighborhood, addr.city, addr.state, addr.cep]
+          .filter(Boolean)
+          .join(' ')
+      );
+      const fullNorm = getAddressSearchableText(addr);
+      const isMatch =
+        tokens.every(tok => addrOnlyNorm.includes(tok)) ||
+        (tokens.length >= 2 && tokens.every(tok => fullNorm.includes(tok)));
+
+      if (isMatch) {
+        const clientObj = clients.find(c => c.id === addr.clientId);
+        const label = [
+          addr.street,
+          addr.number ? `Nº ${addr.number}` : '',
+          addr.neighborhood || '',
+          addr.city || ''
+        ]
+          .filter(Boolean)
+          .join(' - ');
+        matches.push({
+          address: addr,
+          clientName: clientObj?.name || '',
+          label
+        });
+        if (matches.length >= 6) break;
+      }
+    }
+    return matches;
+  }, [searchTerm, addresses, clients]);
+
+  // Busca pelo número da O.S. OU endereço do cliente (disparada ao pressionar Enter, clicar em Buscar ou selecionar sugestão de endereço)
+  const handleExactSearchSubmit = async (
+    e?: React.FormEvent,
+    options?: { overrideTerm?: string; exactAddressId?: string | null }
+  ) => {
+    if (e) e.preventDefault();
+    setIsSearchSuggestionsOpen(false);
+
+    const rawTerm = options?.overrideTerm !== undefined ? options.overrideTerm : searchTerm;
+    const trimmed = rawTerm.trim();
+    const targetAddressId =
+      options?.exactAddressId !== undefined ? options.exactAddressId : activeSearchAddressId;
+
+    // Se o usuário apagou o texto e apertou Enter, volta para a listagem paginada das últimas O.S.
+    if (!trimmed && !targetAddressId) {
       setActiveExactSearch('');
+      setActiveSearchAddressId(null);
       await loadOrdersPage(1, { resetCache: true });
       return;
     }
@@ -1641,11 +1771,105 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
     setIsSearchingExact(true);
     setLoadError(null);
     setActiveExactSearch(trimmed);
+    setActiveSearchAddressId(targetAddressId || null);
 
     try {
-      const found = await dataService.findServiceOrderByExactNumber(trimmed, managerClientId);
-      if (reqId !== pageRequestCounterRef.current) return;
-      const normalized = normalizeOrdersInMemory(found);
+      const foundMap = new Map<string, ServiceOrder>();
+      let exactNumberMatchesCount = 0;
+      let addressMatchesCount = 0;
+
+      if (targetAddressId) {
+        const addrOrders = await dataService.findServiceOrdersByAddressIds([targetAddressId], managerClientId);
+        if (reqId !== pageRequestCounterRef.current) return;
+        for (const ord of addrOrders) {
+          foundMap.set(ord.id, ord);
+        }
+        addressMatchesCount = addrOrders.length;
+      } else {
+        let effectiveAddresses = addresses;
+        if (effectiveAddresses.length === 0) {
+          try {
+            effectiveAddresses = await dataService.getAddresses(managerClientId);
+            if (reqId !== pageRequestCounterRef.current) return;
+            setAddresses(effectiveAddresses);
+          } catch (addrErr) {
+            console.warn('Falha ao carregar endereços para busca:', addrErr);
+          }
+        }
+
+        const normQuery = normalizeText(trimmed);
+        const tokens = normQuery.split(' ').filter(Boolean);
+
+        let matchingAddressIds: string[] = [];
+        if (normQuery.length >= 2 && tokens.length > 0 && effectiveAddresses.length > 0) {
+          const matchedAddrs = effectiveAddresses.filter(addr => {
+            const addrOnlyNorm = normalizeText(
+              [addr.street, addr.number, addr.complement, addr.neighborhood, addr.city, addr.state, addr.cep]
+                .filter(Boolean)
+                .join(' ')
+            );
+            if (tokens.every(tok => addrOnlyNorm.includes(tok))) return true;
+            if (tokens.length >= 2) {
+              const clientObj = clients.find(c => c.id === addr.clientId);
+              const withClientNorm = normalizeText(
+                [clientObj?.name, addr.street, addr.number, addr.complement, addr.neighborhood, addr.city, addr.state, addr.cep]
+                  .filter(Boolean)
+                  .join(' ')
+              );
+              return tokens.every(tok => withClientNorm.includes(tok));
+            }
+            return false;
+          });
+          matchingAddressIds = matchedAddrs.map(a => a.id).slice(0, 150);
+        }
+
+        const [exactRes, addrRes] = await Promise.allSettled([
+          dataService.findServiceOrderByExactNumber(trimmed, managerClientId),
+          matchingAddressIds.length > 0
+            ? dataService.findServiceOrdersByAddressIds(matchingAddressIds, managerClientId)
+            : Promise.resolve([] as ServiceOrder[])
+        ]);
+
+        if (reqId !== pageRequestCounterRef.current) return;
+
+        if (exactRes.status === 'fulfilled') {
+          exactNumberMatchesCount = exactRes.value.length;
+          for (const ord of exactRes.value) {
+            foundMap.set(ord.id, ord);
+          }
+        }
+        if (addrRes.status === 'fulfilled') {
+          addressMatchesCount = addrRes.value.length;
+          for (const ord of addrRes.value) {
+            foundMap.set(ord.id, ord);
+          }
+        }
+
+        // Fallback seguro para O.S. legadas com endereço avulso salvo apenas em clientAddress/addressStreet
+        if (foundMap.size === 0 && normQuery.length >= 3 && matchingAddressIds.length === 0) {
+          const allOrders = await dataService.getServiceOrders(managerClientId);
+          if (reqId !== pageRequestCounterRef.current) return;
+          for (const ord of allOrders) {
+            const legacyAddrNorm = normalizeText(
+              [ord.clientAddress, ord.addressStreet].filter(Boolean).join(' ')
+            );
+            if (legacyAddrNorm && tokens.every(tok => legacyAddrNorm.includes(tok))) {
+              foundMap.set(ord.id, ord);
+              addressMatchesCount++;
+            }
+          }
+        }
+      }
+
+      // Se encontrou exclusivamente por número exato da O.S., limpa filtros secundários para garantir que a O.S. solicitada seja exibida
+      if (exactNumberMatchesCount > 0 && addressMatchesCount === 0) {
+        if (statusFilter !== 'all') setStatusFilter('all');
+        if (workshopOnlyFilter) setWorkshopOnlyFilter(false);
+        if (startDateFilter) setStartDateFilter('');
+        if (endDateFilter) setEndDateFilter('');
+      }
+
+      const normalized = normalizeOrdersInMemory(Array.from(foundMap.values()));
       setPaginationMode('exact_search');
       setOrders(sortOrdersByCreationDateDesc(normalized));
       setCurrentPage(1);
@@ -1653,7 +1877,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       setLoadError(null);
     } catch (err) {
       if (reqId !== pageRequestCounterRef.current) return;
-      console.error('Erro na busca exata de O.S.:', err);
+      console.error('Erro na busca de O.S.:', err);
       setLoadError(formatOrdersLoadError(err));
     } finally {
       if (reqId === pageRequestCounterRef.current) {
@@ -1666,6 +1890,8 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
   const handleClearExactSearch = async () => {
     setSearchTerm('');
     setActiveExactSearch('');
+    setActiveSearchAddressId(null);
+    setIsSearchSuggestionsOpen(false);
     await loadOrdersPage(1, { resetCache: true });
   };
 
@@ -1854,9 +2080,9 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       return;
     }
     if (activeExactSearch) {
-      // Se o usuário mudou filtro de status/oficina/período/tamanho enquanto estava em busca exata, limpa a busca e aplica o filtro
-      setActiveExactSearch('');
-      setSearchTerm('');
+      // Mantém os resultados da busca por O.S./endereço e aplica os filtros de status/oficina/período sobre eles
+      setCurrentPage(1);
+      return;
     }
     loadOrdersPage(1, { resetCache: true, forceRefresh: false });
   }, [managerClientId, statusFilter, workshopOnlyFilter, startDateFilter, endDateFilter, itemsPerPage, userRole]);
@@ -2704,7 +2930,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
     }
   };
 
-  // Reabrir OS (Permitido exclusivamente para Administradores)
+  // Reabrir OS (Permitido exclusivamente para Administradores - O.S. canceladas)
   const handleReopen = async (id: string) => {
     if (userRole !== UserRole.ADMIN) {
       alert('Apenas Administradores do sistema têm permissão para reabrir uma Ordem de Serviço cancelada.');
@@ -2718,6 +2944,134 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       console.error(err);
       alert('Erro ao reabrir O.S.');
     }
+  };
+
+  // Limpa estados de reabertura do modal ao abrir/fechar ou trocar de O.S.
+  useEffect(() => {
+    setIsReopenConfirmOpen(false);
+    setIsReopeningOrder(false);
+    setReopenFeedback(null);
+  }, [isFormOpen, selectedOrder?.id]);
+
+  // Converte qualquer formato de timestamp/data salvo na O.S. em Date válido
+  const parseOrderDateValue = (rawVal: any): Date | null => {
+    if (!rawVal) return null;
+    if (rawVal instanceof Date) return isNaN(rawVal.getTime()) ? null : rawVal;
+    if (typeof rawVal === 'number') {
+      const d = new Date(rawVal);
+      return isNaN(d.getTime()) ? null : d;
+    }
+    if (typeof rawVal === 'object') {
+      if (typeof rawVal.toDate === 'function') {
+        const d = rawVal.toDate();
+        return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+      }
+      if (typeof rawVal.seconds === 'number') {
+        const d = new Date(rawVal.seconds * 1000);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof rawVal._seconds === 'number') {
+        const d = new Date(rawVal._seconds * 1000);
+        return isNaN(d.getTime()) ? null : d;
+      }
+      return null;
+    }
+    if (typeof rawVal === 'string') {
+      return parseFlexibleDate(rawVal);
+    }
+    return null;
+  };
+
+  // Avalia elegibilidade para reabrir O.S. finalizada (somente se finalizada/pré-finalizada e há menos de 15 dias)
+  const getFinalizedReopenEligibility = (
+    order: ServiceOrder | null,
+    currentStatus: ServiceOrder['status'],
+    currentFinishedAt: string
+  ) => {
+    const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000;
+    const isCancelled = currentStatus === 'cancelada' || order?.status === 'cancelada';
+    const isFinalized = Boolean(
+      order &&
+      !isCancelled &&
+      (currentStatus === 'finalizada' ||
+        currentStatus === 'pre_finalizada' ||
+        order.status === 'finalizada' ||
+        order.status === 'pre_finalizada' ||
+        order.adminFinalized)
+    );
+
+    if (!isFinalized || !order) {
+      return {
+        isFinalized: false,
+        canReopen: false,
+        daysSinceFinalized: null as number | null,
+        reason: 'Disponível apenas para O.S. já finalizadas (há menos de 15 dias)'
+      };
+    }
+
+    const finalizedDate =
+      parseOrderDateValue(order.adminFinalizedAt) ||
+      parseOrderDateValue(order.finishedAt) ||
+      parseOrderDateValue(currentFinishedAt) ||
+      parseOrderDateValue(order.techFinalizedAt);
+
+    if (!finalizedDate) {
+      return {
+        isFinalized: true,
+        canReopen: false,
+        daysSinceFinalized: null as number | null,
+        reason: 'Data de finalização não localizada para validar o prazo de 15 dias'
+      };
+    }
+
+    const elapsedMs = Date.now() - finalizedDate.getTime();
+    const daysSinceFinalized = Math.max(0, Math.floor(elapsedMs / (24 * 60 * 60 * 1000)));
+    const isWithin15Days = elapsedMs < FIFTEEN_DAYS_MS;
+
+    return {
+      isFinalized: true,
+      canReopen: isWithin15Days,
+      daysSinceFinalized,
+      reason: isWithin15Days
+        ? `Reabrir O.S. preservando todos os dados (${daysSinceFinalized === 0 ? 'finalizada hoje' : `finalizada há ${daysSinceFinalized} ${daysSinceFinalized === 1 ? 'dia' : 'dias'}`} — limite de 15 dias)`
+        : `Prazo de reabertura expirado (finalizada há ${daysSinceFinalized} dias — limite máximo de 15 dias)`
+    };
+  };
+
+  // Executa a reabertura de uma O.S. finalizada (< 15 dias) preservando 100% dos dados preenchidos
+  const handleConfirmReopenFinalizedOrder = async () => {
+    if (!selectedOrder || isReopeningOrder || userRole === UserRole.TECHNICIAN) return;
+    const eligibility = getFinalizedReopenEligibility(selectedOrder, formStatus, formFinishedAt);
+    if (!eligibility.canReopen) {
+      setIsReopenConfirmOpen(false);
+      return;
+    }
+
+    setIsReopeningOrder(true);
+    try {
+      await dataService.reopenServiceOrder(selectedOrder.id);
+      patchOrderInLocalState(selectedOrder.id, { status: 'aberta', adminFinalized: false });
+      setFormStatus('aberta');
+      setIsReopenConfirmOpen(false);
+      setReopenFeedback('Ordem de Serviço reaberta com sucesso! Status alterado para "Em Aberto" preservando todos os dados preenchidos.');
+    } catch (err) {
+      console.error('Erro ao reabrir O.S. finalizada:', err);
+      setReopenFeedback(null);
+      setIsReopenConfirmOpen(false);
+    } finally {
+      setIsReopeningOrder(false);
+    }
+  };
+
+  // Regra de bloqueio do Diagnóstico Técnico para o administrativo:
+  // O campo fica liberado por padrão (inclusive ao criar/editar O.S. pelo administrativo),
+  // ficando bloqueado somente quando a O.S. foi finalizada pelos técnicos (PWA ou Android)
+  // e já possui diagnóstico técnico preenchido.
+  const isOrderDiagnosisLockedForAdmin = (order: ServiceOrder | null, role: UserRole): boolean => {
+    if (role === UserRole.TECHNICIAN || !order) return false;
+    const finalizedByTech = Boolean(order.techFinalized || order.techFinalizedAt);
+    const hasSavedDiagnosis = Boolean(order.diagnosis && order.diagnosis.trim().length > 0);
+    return finalizedByTech && hasSavedDiagnosis;
   };
 
   // Salvar OS
@@ -2929,8 +3283,8 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       plannedDate: formPlannedDate || undefined,
       
       description: formDescription ? formDescription.trim().toUpperCase() : '',
-      diagnosis: userRole !== UserRole.TECHNICIAN
-        ? (selectedOrder?.diagnosis || (formDiagnosis ? formDiagnosis.trim().toUpperCase() : undefined))
+      diagnosis: isOrderDiagnosisLockedForAdmin(selectedOrder, userRole)
+        ? selectedOrder?.diagnosis
         : (formDiagnosis ? formDiagnosis.trim().toUpperCase() : undefined),
       solution: formSolution ? formSolution.trim().toUpperCase() : undefined,
       internalNotes: formTechnicalReport ? formTechnicalReport.trim().toUpperCase() : undefined,
@@ -3998,7 +4352,9 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       type: formType ? formType.toUpperCase() : selectedOrder.type,
       isWorkshop: formIsWorkshop,
       description: formDescription ? formDescription.trim().toUpperCase() : selectedOrder.description,
-      diagnosis: formDiagnosis ? formDiagnosis.trim().toUpperCase() : selectedOrder.diagnosis,
+      diagnosis: isOrderDiagnosisLockedForAdmin(selectedOrder, userRole)
+        ? selectedOrder.diagnosis
+        : (formDiagnosis ? formDiagnosis.trim().toUpperCase() : undefined),
       solution: formSolution ? formSolution.trim().toUpperCase() : selectedOrder.solution,
       internalNotes: formTechnicalReport ? formTechnicalReport.trim().toUpperCase() : (selectedOrder.internalNotes || selectedOrder.technicalReport || selectedOrder.routeNotes),
       technicalReport: formTechnicalReport ? formTechnicalReport.trim().toUpperCase() : (selectedOrder.technicalReport || selectedOrder.routeNotes),
@@ -5355,19 +5711,27 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
     }
   };  // Lista exibida na tabela principal:
   // - Modo cursor (padrão): exibe exatamente a página atual de 25 últimas O.S. carregadas do Firestore
-  // - Modo exact_search: exibe exatamente o resultado da busca pelo nº exato da O.S.
+  // - Modo exact_search: exibe o resultado da busca por nº da O.S. ou endereço do cliente (refinável por status/período/oficina)
   // - Modo filtered_all: aplica refino de filtros secundários sobre o subconjunto filtrado no servidor
   const filteredOrders = useMemo(() => {
-    if (userRole !== UserRole.TECHNICIAN && (paginationMode === 'cursor' || paginationMode === 'exact_search')) {
+    const hasActiveClientFilter =
+      statusFilter !== 'all' ||
+      workshopOnlyFilter ||
+      Boolean(startDateFilter) ||
+      Boolean(endDateFilter);
+
+    if (userRole !== UserRole.TECHNICIAN && paginationMode === 'cursor' && !hasActiveClientFilter) {
       return orders;
     }
 
     const list = orders.filter(o => {
+      if (!o) return false;
+      const orderStatus = o.status || 'aberta';
       const matchStatus = statusFilter === 'all'
         ? true
         : statusFilter === 'tech_finalized'
-          ? Boolean(o.techFinalized && o.status === 'aberta')
-          : o.status === statusFilter;
+          ? Boolean(o.techFinalized && orderStatus === 'aberta')
+          : orderStatus === statusFilter;
 
       let matchDate = true;
       if (startDateFilter || endDateFilter) {
@@ -5375,17 +5739,16 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
         const finalizedDate = o.finishedAt || o.adminFinalizedAt || o.techFinalizedAt || o.clientSignatureDate;
         const isFinished = o.status === 'finalizada' || o.status === 'pre_finalizada' || o.techFinalized || o.adminFinalized;
         const rawDate = (isFinished && finalizedDate) ? finalizedDate : (finalizedDate || o.createdAt || o.openedAt);
-        if (rawDate) {
-          const dateStr = typeof rawDate === 'string' ? rawDate : (rawDate.seconds ? new Date(rawDate.seconds * 1000).toISOString() : '');
-          if (dateStr) {
-            const dateOnly = dateStr.substring(0, 10); // "YYYY-MM-DD"
-            if (startDateFilter && dateOnly < startDateFilter) {
-              matchDate = false;
-            }
-            if (endDateFilter && dateOnly > endDateFilter) {
-              matchDate = false;
-            }
-          } else {
+        const parsedDate = parseOrderDateValue(rawDate);
+        if (parsedDate) {
+          const year = parsedDate.getFullYear();
+          const month = String(parsedDate.getMonth() + 1).padStart(2, '0');
+          const day = String(parsedDate.getDate()).padStart(2, '0');
+          const dateOnly = `${year}-${month}-${day}`;
+          if (startDateFilter && dateOnly < startDateFilter) {
+            matchDate = false;
+          }
+          if (endDateFilter && dateOnly > endDateFilter) {
             matchDate = false;
           }
         } else {
@@ -5494,19 +5857,16 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       if (f.workshopFilter === 'standard_only' && o.isWorkshop) return false;
 
       if (f.startDate || f.endDate) {
-        // Regra do sistema: no caso das ordens de serviço a data a ser considerada é a data de finalização
-        const finalizedDate = o.finishedAt || o.adminFinalizedAt || o.techFinalizedAt || o.clientSignatureDate;
-        const isFinished = o.status === 'finalizada' || o.status === 'pre_finalizada' || o.techFinalized || o.adminFinalized;
-        const rawDate = (isFinished && finalizedDate) ? finalizedDate : (finalizedDate || o.createdAt || o.openedAt);
-        if (rawDate) {
-          const dateStr = typeof rawDate === 'string' ? rawDate : (rawDate.seconds ? new Date(rawDate.seconds * 1000).toISOString() : '');
-          if (dateStr) {
-            const dateOnly = dateStr.substring(0, 10);
-            if (f.startDate && dateOnly < f.startDate) return false;
-            if (f.endDate && dateOnly > f.endDate) return false;
-          } else {
-            return false;
-          }
+        // Relatório Avançado: filtra exclusivamente pela data de abertura da O.S. (openedAt, com fallback para createdAt em legadas)
+        const rawOpeningDate = o.openedAt || o.createdAt;
+        const openingDateObj = parseOrderDateValue(rawOpeningDate);
+        if (openingDateObj) {
+          const year = openingDateObj.getFullYear();
+          const month = String(openingDateObj.getMonth() + 1).padStart(2, '0');
+          const day = String(openingDateObj.getDate()).padStart(2, '0');
+          const dateOnly = `${year}-${month}-${day}`;
+          if (f.startDate && dateOnly < f.startDate) return false;
+          if (f.endDate && dateOnly > f.endDate) return false;
         } else {
           return false;
         }
@@ -5572,7 +5932,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
     ].filter(d => d.value > 0);
   }, [reportFilteredOrders]);
 
-  const handleExportCSV = () => {
+  const handleExportCSV = async () => {
     if (reportFilteredOrders.length === 0) return;
     
     // Formatação segura de célula CSV (escapa aspas duplas)
@@ -5582,14 +5942,66 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
       return `"${str}"`;
     };
 
+    const formatBtusForCsv = (rawBtus: string | undefined | null): string => {
+      if (!rawBtus) return '';
+      const raw = String(rawBtus).trim();
+      if (!raw) return '';
+      if (raw.toUpperCase().includes('BTU')) {
+        return raw;
+      }
+      const num = Number(raw.replace(/\./g, '').replace(/,/g, ''));
+      if (!isNaN(num) && num > 0) {
+        const adjusted = num < 1000 ? num * 1000 : num;
+        return `${adjusted.toLocaleString('pt-BR')} BTUs`;
+      }
+      return `${raw} BTUs`;
+    };
+
+    // Mapa de equipamentos para fallback caso alguma O.S. antiga tenha apenas equipmentId
+    const equipmentMap = new Map<string, Equipment>();
+    equipments.forEach(eq => {
+      if (eq?.id) equipmentMap.set(eq.id, eq);
+    });
+
+    const missingAddressIds = new Set<string>();
+    reportFilteredOrders.forEach(o => {
+      const eqId = (o.equipmentId || '').trim();
+      const isRealEqId =
+        Boolean(eqId) &&
+        eqId !== 'OUTRO EQUIPAMENTO' &&
+        eqId !== 'OUTRO_EQUIPAMENTO';
+      const missingEqFields =
+        !o.equipmentSector?.trim() ||
+        !o.equipmentBrand?.trim() ||
+        !o.equipmentBtus?.trim();
+      if (isRealEqId && missingEqFields && !equipmentMap.has(eqId) && o.addressId) {
+        missingAddressIds.add(o.addressId);
+      }
+    });
+
+    if (missingAddressIds.size > 0) {
+      await Promise.all(
+        Array.from(missingAddressIds).map(async (addrId) => {
+          try {
+            const addrEquips = await dataService.getEquipments(addrId, true);
+            addrEquips.forEach(eq => {
+              if (eq?.id) equipmentMap.set(eq.id, eq);
+            });
+          } catch (err) {
+            console.warn('Falha ao buscar equipamentos para CSV do endereço:', addrId, err);
+          }
+        })
+      );
+    }
+
     // Cabeçalho do CSV com caractere BOM para suporte ao Excel em pt-BR
     const headers = [
       'Nº OS', 
       'Cliente', 
       'Endereço', 
-      'CNPJ', 
+      'Setor',
+      'Marca / Potência',
       'Data Abertura', 
-      'Empresa', 
       'Tipo', 
       'Técnico', 
       'Status', 
@@ -5616,14 +6028,24 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
             addrObj.cep ? `CEP: ${addrObj.cep}` : ''
           ].filter(Boolean).join(' - ')
         : (o.clientAddress || o.addressStreet || clientObj?.fullAddress || '');
+
+      const eqObj = o.equipmentId ? equipmentMap.get(o.equipmentId) : undefined;
+      const sectorText = (o.equipmentSector || eqObj?.sector || '').trim();
+      const brandText = (o.equipmentBrand || eqObj?.brand || '').trim();
+      const btusText = formatBtusForCsv(o.equipmentBtus || eqObj?.btus);
+      const brandPowerParts = [brandText, btusText].filter(Boolean);
+      const brandPowerText =
+        brandPowerParts.length > 0
+          ? brandPowerParts.join(' - ')
+          : ((o.equipmentName || eqObj?.name || '').trim());
       
       return [
         escapeCsv(osNum),
         escapeCsv(o.clientName || ''),
         escapeCsv(addressText),
-        escapeCsv(o.clientCnpj || ''),
+        escapeCsv(sectorText),
+        escapeCsv(brandPowerText),
         escapeCsv(dateStr),
-        escapeCsv(getActiveCompanyForOrder(o.serviceCompany).shortName),
         escapeCsv(o.type || ''),
         escapeCsv(techName),
         escapeCsv(getStatusLabel(o.status)),
@@ -6164,10 +6586,10 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                             <td className="os-print-tc os-print-bold">{(srv.code || '').toUpperCase()}</td>
                             <td className="os-print-tl">{(srv.description || '').toUpperCase()}</td>
                             <td className="os-print-tc">{(srv.unit || '').toUpperCase()}</td>
-                            <td className="os-print-tc">{srv.quantity}</td>
-                            <td className="os-print-tr">R$ {srv.unitValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
-                            <td className="os-print-tc">{srv.discountPercent}%</td>
-                            <td className="os-print-tr os-print-bold">R$ {srv.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                            <td className="os-print-tc">{Number(srv.quantity) || 0}</td>
+                            <td className="os-print-tr">R$ {(Number(srv.unitValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                            <td className="os-print-tc">{Number(srv.discountPercent) || 0}%</td>
+                            <td className="os-print-tr os-print-bold">R$ {(Number(srv.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -6199,10 +6621,10 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                             <td className="os-print-tc os-print-bold">{(prod.code || '').toUpperCase()}</td>
                             <td className="os-print-tl">{(prod.description || '').toUpperCase()}</td>
                             <td className="os-print-tc">{(prod.unit || '').toUpperCase()}</td>
-                            <td className="os-print-tc">{prod.quantity.toFixed(2).replace('.', ',')}</td>
-                            <td className="os-print-tr">R$ {prod.unitValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
-                            <td className="os-print-tc">{prod.discountPercent}%</td>
-                            <td className="os-print-tr os-print-bold">R$ {prod.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                            <td className="os-print-tc">{(Number(prod.quantity) || 0).toFixed(2).replace('.', ',')}</td>
+                            <td className="os-print-tr">R$ {(Number(prod.unitValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
+                            <td className="os-print-tc">{Number(prod.discountPercent) || 0}%</td>
+                            <td className="os-print-tr os-print-bold">R$ {(Number(prod.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -6212,7 +6634,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
 
                 {/* LINHA FINAL: TOTAL DA OS */}
                 <div className="os-print-total-row">
-                  Total da OS: R$ {orderToRender.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                  Total da OS: R$ {(Number(orderToRender.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                 </div>
               </div>
             )}
@@ -6550,6 +6972,18 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
             >
               <Droplets className="w-4 h-4" />
               Jateamento (Gerador)
+            </button>
+            <button
+              onClick={() => setActiveTab('laudos')}
+              className={cn(
+                "px-6 py-3 text-xs font-black uppercase tracking-wider border-b-2 transition-all flex items-center gap-2 cursor-pointer",
+                activeTab === 'laudos'
+                  ? "border-blue-600 text-blue-600"
+                  : "border-transparent text-slate-400 hover:text-slate-600"
+              )}
+            >
+              <FileCheck2 className="w-4 h-4" />
+              Laudos
             </button>
           </div>
         )}
@@ -7327,6 +7761,29 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
               <JettingControlCenter onGenerateOS={handleGenerateJettingOS} onGenerateBatchOS={handleGenerateJettingOSBatch} />
             </React.Suspense>
           </div>
+        ) : activeTab === 'laudos' ? (
+          <TechnicalReportsTab
+            clients={clients}
+            userRole={userRole}
+            managerClientId={managerClientId}
+            currentUserName={userProfile?.name || userProfile?.email || 'Administrador'}
+            getCompanyConfig={getActiveCompanyForOrder}
+            refreshTrigger={laudosRefreshTrigger}
+            onReportDeleted={(deletedServiceOrderId) => {
+              setOrders((prev) =>
+                prev.map((o) =>
+                  o.id === deletedServiceOrderId
+                    ? { ...o, hasTechnicalReport: false, technicalReportId: undefined }
+                    : o
+                )
+              );
+              setSelectedOrder((prev) =>
+                prev && prev.id === deletedServiceOrderId
+                  ? { ...prev, hasTechnicalReport: false, technicalReportId: undefined }
+                  : prev
+              );
+            }}
+          />
         ) : activeTab === 'list' ? (
           <>
             {/* Banner de Otimização de Mídia sob Demanda (Apenas Admin, quando existirem O.S. legadas com mídia inline) */}
@@ -7380,14 +7837,25 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
             {/* Filtros e Busca */}
             <div className="flex flex-col gap-3 bg-white p-4 border border-slate-200/80 rounded-2xl shadow-3xs no-print">
               <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-                {/* Busca por Número Exato da O.S. (acionada somente ao apertar Enter ou clicar em Buscar) */}
-                <form onSubmit={handleExactSearchSubmit} className="flex items-center gap-1.5 md:col-span-5">
+                {/* Busca por Número da O.S. ou Endereço do Cliente (acionada ao apertar Enter, clicar em Buscar ou selecionar sugestão) */}
+                <form
+                  onSubmit={(e) => handleExactSearchSubmit(e, { exactAddressId: null })}
+                  className="flex items-center gap-1.5 md:col-span-5"
+                >
                   <div className="relative flex-1 min-w-0">
                     <input
                       type="text"
-                      placeholder="Nº exato da O.S. (ex: DC979) + Enter"
+                      placeholder="Nº da O.S. ou endereço do cliente + Enter"
                       value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
+                      onFocus={() => setIsSearchSuggestionsOpen(true)}
+                      onBlur={() => {
+                        setTimeout(() => setIsSearchSuggestionsOpen(false), 180);
+                      }}
+                      onChange={(e) => {
+                        setSearchTerm(e.target.value);
+                        setActiveSearchAddressId(null);
+                        setIsSearchSuggestionsOpen(true);
+                      }}
                       className="w-full pl-9 pr-8 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 placeholder:text-slate-400 focus:ring-2 focus:ring-blue-500/10 focus:border-blue-500 outline-none transition-all uppercase"
                     />
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -7401,12 +7869,46 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                         <X className="w-3.5 h-3.5" />
                       </button>
                     )}
+
+                    {/* Sugestões rápidas de endereços cadastrados */}
+                    {isSearchSuggestionsOpen && searchAddressSuggestions.length > 0 && (
+                      <div className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg z-30 overflow-hidden max-h-64 overflow-y-auto">
+                        <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 text-[9.5px] font-black uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                          <MapPin className="w-3 h-3 text-blue-500" />
+                          <span>Endereços encontrados (clique para filtrar)</span>
+                        </div>
+                        {searchAddressSuggestions.map(({ address, clientName, label }) => (
+                          <button
+                            key={address.id}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              setSearchTerm(label);
+                              handleExactSearchSubmit(undefined, {
+                                overrideTerm: label,
+                                exactAddressId: address.id
+                              });
+                            }}
+                            className="w-full text-left px-3 py-2 hover:bg-blue-50/70 transition-colors border-b border-slate-100 last:border-b-0 cursor-pointer"
+                          >
+                            <div className="text-[11px] font-extrabold text-slate-800 uppercase truncate">
+                              {label}
+                            </div>
+                            {clientName && (
+                              <div className="text-[10px] font-semibold text-slate-400 uppercase truncate mt-0.5">
+                                {clientName}
+                              </div>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <button
                     type="submit"
                     disabled={isSearchingExact}
                     className="px-3.5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-[11px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 shrink-0 cursor-pointer shadow-3xs"
-                    title="Buscar O.S. pelo número exato (Enter)"
+                    title="Buscar por número da O.S. ou endereço do cliente (Enter)"
                   >
                     {isSearchingExact ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
                     <span>Buscar</span>
@@ -7421,7 +7923,13 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                       <button
                         key={st}
                         type="button"
-                        onClick={() => setStatusFilter(st)}
+                        onClick={() => {
+                          if (st === statusFilter) return;
+                          if (!activeExactSearch) {
+                            setIsFilteringList(true);
+                          }
+                          setStatusFilter(st);
+                        }}
                         className={cn(
                           "px-2.5 py-1.5 text-[10px] font-black rounded-lg transition-all uppercase tracking-wide leading-none cursor-pointer whitespace-nowrap",
                           statusFilter === st 
@@ -7445,19 +7953,34 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                 <input
                   type="date"
                   value={startDateFilter}
-                  onChange={(e) => setStartDateFilter(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    if (nextVal === startDateFilter) return;
+                    if (!activeExactSearch) setIsFilteringList(true);
+                    setStartDateFilter(nextVal);
+                  }}
                   className="flex-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-700 focus:ring-2 focus:ring-blue-500/10 focus:border-blue-500 outline-none transition-all"
                 />
                 <span className="text-[10px] text-slate-400 font-black uppercase shrink-0">a</span>
                 <input
                   type="date"
                   value={endDateFilter}
-                  onChange={(e) => setEndDateFilter(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    if (nextVal === endDateFilter) return;
+                    if (!activeExactSearch) setIsFilteringList(true);
+                    setEndDateFilter(nextVal);
+                  }}
                   className="flex-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-[10px] font-bold text-slate-700 focus:ring-2 focus:ring-blue-500/10 focus:border-blue-500 outline-none transition-all"
                 />
                 {(startDateFilter || endDateFilter) && (
                   <button 
-                    onClick={() => { setStartDateFilter(''); setEndDateFilter(''); }}
+                    type="button"
+                    onClick={() => {
+                      if (!activeExactSearch) setIsFilteringList(true);
+                      setStartDateFilter('');
+                      setEndDateFilter('');
+                    }}
                     className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors shrink-0 cursor-pointer"
                     title="Limpar período"
                   >
@@ -7471,7 +7994,10 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
             <div className="flex items-center justify-end gap-2 md:col-span-6">
               <button
                 type="button"
-                onClick={() => setWorkshopOnlyFilter(prev => !prev)}
+                onClick={() => {
+                  if (!activeExactSearch) setIsFilteringList(true);
+                  setWorkshopOnlyFilter(prev => !prev);
+                }}
                 className={cn(
                   "flex-1 min-w-0 py-2 px-2.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all flex items-center justify-between border cursor-pointer shadow-3xs",
                   workshopOnlyFilter
@@ -7541,7 +8067,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
               <div className="flex items-center gap-2 text-xs font-bold text-blue-900">
                 <Search className="w-4 h-4 text-blue-600 shrink-0" />
                 <span>
-                  Busca exata pelo número <strong className="uppercase">#{activeExactSearch.replace(/^#+/, '')}</strong>
+                  Busca por O.S. / Endereço: <strong className="uppercase">"{activeExactSearch}"</strong>
                   {!isSearchingExact && ` — ${filteredOrders.length} resultado(s)`}
                 </span>
               </div>
@@ -7557,13 +8083,15 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
 
           {/* Lista de OS */}
           <div className="bg-white border border-slate-200/80 rounded-2xl shadow-3xs overflow-hidden no-print">
-            {(loading && orders.length === 0) || isSearchingExact ? (
+            {(loading && orders.length === 0) || isSearchingExact || isFilteringList ? (
               <div className="p-12 text-center space-y-3">
                 <Loader2 className="w-7 h-7 text-blue-600 animate-spin mx-auto" />
                 <p className="text-slate-500 font-bold uppercase tracking-wider text-xs">
                   {isSearchingExact
-                    ? `Buscando O.S. #${activeExactSearch.replace(/^#+/, '')}...`
-                    : `Carregando as últimas ${itemsPerPage} Ordens de Serviço...`}
+                    ? `Buscando O.S. para "${activeExactSearch}"...`
+                    : isFilteringList
+                      ? `Filtrando Ordens de Serviço${statusFilter !== 'all' ? ` (${getStatusLabel(statusFilter)})` : workshopOnlyFilter ? ' (Oficina)' : (startDateFilter || endDateFilter) ? ' (Período)' : ''}...`
+                      : `Carregando as últimas ${itemsPerPage} Ordens de Serviço...`}
                 </p>
               </div>
             ) : loadError && orders.length === 0 ? (
@@ -7592,7 +8120,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
               <div className="p-12 text-center space-y-3">
                 <p className="text-slate-400 font-bold uppercase tracking-wider text-xs">
                   {activeExactSearch
-                    ? `Nenhuma Ordem de Serviço encontrada com o número exato "${activeExactSearch}".`
+                    ? `Nenhuma Ordem de Serviço encontrada para "${activeExactSearch}".`
                     : 'Nenhuma Ordem de Serviço encontrada.'}
                 </p>
                 {activeExactSearch ? (
@@ -7709,7 +8237,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                         <tr key={o.id} className={cn("transition-colors", o.isWorkshop ? "bg-purple-50/35 hover:bg-purple-50/65 border-l-4 border-l-purple-600" : "hover:bg-slate-50/50")}>
                           <td className="px-5 py-4 font-black text-slate-700">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span>#{o.osNumber || (o.id && !o.id.startsWith('OS_') ? o.id : '00000')}</span>
+                              <span>#{o.osNumber || (o.id && !String(o.id).startsWith('OS_') ? o.id : '00000')}</span>
                               {o.isWorkshop && (
                                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-black bg-purple-100 text-purple-900 border border-purple-200/80 shadow-2xs" title="Equipamento recolhido para conserto na Oficina">
                                   <Wrench className="w-3 h-3 text-purple-700" />
@@ -7742,7 +8270,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                           <td className="px-5 py-4">
                             <div className="font-semibold text-slate-600">{o.type}</div>
                             <div className="text-[9px] text-slate-400 font-bold">
-                              {o.openedAt ? new Date(o.openedAt).toLocaleDateString('pt-BR') : 'Sem data'}
+                              {formatDateSafe(o.openedAt) || 'Sem data'}
                             </div>
                           </td>
                           <td className="px-5 py-4 text-center">
@@ -7758,7 +8286,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                             </span>
                           </td>
                           <td className="px-5 py-4 text-right font-black text-slate-800">
-                            R$ {o.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                            R$ {(Number(o.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                           </td>
                           <td className="px-5 py-4 text-center">
                             <div className="flex items-center justify-center gap-1.5">
@@ -8672,7 +9200,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                               </span>
                             </td>
                             <td className="px-5 py-3.5 text-right font-black text-slate-800">
-                              R$ {o.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                              R$ {(Number(o.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                             </td>
                             <td className="px-5 py-3.5 text-center">
                               <div className="flex items-center justify-center gap-1.5">
@@ -8784,6 +9312,8 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
         const isOrderCancelled = Boolean(formStatus === 'cancelada' || selectedOrder?.status === 'cancelada');
         const isOrderFinalized = Boolean(selectedOrder && (selectedOrder.status === 'finalizada' || selectedOrder.status === 'pre_finalizada' || selectedOrder.status === 'cancelada'));
         const isLockedForTech = isTechnician && isOrderFinalized;
+        const isDiagnosisLockedForAdmin = isOrderDiagnosisLockedForAdmin(selectedOrder, userRole);
+        const isDiagnosisDisabled = isDiagnosisLockedForAdmin || isLockedForTech;
         const canEditFinalizedItems = !isOrderCancelled && (!isAlreadyFinalized || isAdminUser);
         const canSaveOrder = !isOrderCancelled && (!isAlreadyFinalized || isAdminUser);
 
@@ -8830,17 +9360,108 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
           )
         );
 
+        const buildLaudoSourceOrder = (): TechnicalReportSourceOrderData | undefined => {
+          if (!selectedOrder) return undefined;
+          const clientObj = clients.find((c) => c.id === (formClientId || selectedOrder.clientId));
+          const addrObj = addresses.find((a) => a.id === (formAddressId || selectedOrder.addressId));
+          const eqObj = equipments.find((e) => e.id === (formEquipmentId || selectedOrder.equipmentId));
+
+          const composedAddress = addrObj
+            ? [
+                addrObj.street,
+                addrObj.number ? `Nº ${addrObj.number}` : '',
+                addrObj.neighborhood,
+                addrObj.city && addrObj.state ? `${addrObj.city} - ${addrObj.state}` : (addrObj.city || addrObj.state),
+                addrObj.cep ? `CEP: ${addrObj.cep}` : ''
+              ]
+                .filter(Boolean)
+                .join(' - ')
+            : (selectedOrder.addressStreet || '');
+
+          const resolveTechName = (techId?: string): string => {
+            if (!techId) return '';
+            const found = technicians.find((t) => t.id === techId || t.name === techId);
+            return (found?.fullName || found?.name || techId).trim();
+          };
+          const techNamesList = [
+            resolveTechName(formTechnicianId || selectedOrder.technicianId),
+            resolveTechName(formTechnician2Id || selectedOrder.technician2Id)
+          ].filter(Boolean);
+          const uniqueTechNames = Array.from(new Set(techNamesList)).join(' / ');
+
+          return {
+            serviceOrderId: selectedOrder.id,
+            osNumber: formOsNumber || selectedOrder.osNumber || selectedOrder.id,
+            externalOs: formExternalOs || selectedOrder.externalOs || undefined,
+            serviceCompany: formServiceCompany || selectedOrder.serviceCompany || 'lefrio',
+            clientId: formClientId || selectedOrder.clientId || '',
+            clientName: clientObj?.fullName || clientObj?.name || selectedOrder.clientName || '',
+            clientCnpj: clientObj?.cnpj || undefined,
+            addressId: formAddressId || selectedOrder.addressId || undefined,
+            addressLabel: composedAddress || selectedOrder.addressStreet || '',
+            equipmentId: formEquipmentId || selectedOrder.equipmentId || undefined,
+            equipmentName: eqObj?.name || selectedOrder.equipmentName || undefined,
+            equipmentBrand: eqObj?.brand || selectedOrder.equipmentBrand || undefined,
+            equipmentBtus: eqObj?.btus || selectedOrder.equipmentBtus || undefined,
+            equipmentSector: eqObj?.sector || selectedOrder.equipmentSector || undefined,
+            equipmentPatrimony: eqObj?.patrimony || selectedOrder.equipmentPatrimony || undefined,
+            description: formDescription || selectedOrder.description || '',
+            diagnosis: formDiagnosis || selectedOrder.diagnosis || '',
+            solution: formSolution || selectedOrder.solution || '',
+            photos: formPhotos && formPhotos.length > 0 ? formPhotos : (selectedOrder.photos || []),
+            mediaExternalized: selectedOrder.mediaExternalized,
+            technicianNames: uniqueTechNames || selectedOrder.technicianName || selectedOrder.authenticatedTeam || '',
+            techSignature: formTechSignature || selectedOrder.techSignature || undefined,
+            authenticatedTeam: selectedOrder.authenticatedTeam || undefined,
+            clientRepresentative: formRepresentative || selectedOrder.clientRepresentative || undefined,
+            clientRepresentativeMatricula: formRepresentativeMatricula || selectedOrder.clientRepresentativeMatricula || undefined,
+            clientRepresentativeRole: formRepresentativeRole || selectedOrder.clientRepresentativeRole || undefined,
+            clientSignature: formClientSignature || selectedOrder.clientSignature || undefined,
+            clientSignatureDate: formClientSignatureDate || selectedOrder.clientSignatureDate || undefined
+          };
+        };
+
         return (
         <div className={cn(
           userRole === UserRole.TECHNICIAN
             ? "w-full no-print print:hidden mt-6"
             : "fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-40 overflow-y-auto no-print print:hidden"
         )}>
+          {isLaudoModalMode && selectedOrder && userRole !== UserRole.TECHNICIAN && (
+            <TechnicalReportModal
+              mode="from_os"
+              sourceOrder={buildLaudoSourceOrder()}
+              company={getActiveCompanyForOrder(formServiceCompany || selectedOrder.serviceCompany)}
+              currentUserName={userProfile?.name || userProfile?.email || 'Administrador'}
+              readOnly={userRole === UserRole.MANAGER}
+              onBackToOS={() => setIsLaudoModalMode(false)}
+              onClose={() => {
+                setIsLaudoModalMode(false);
+                setIsFormOpen(false);
+              }}
+              onSaved={(savedReport) => {
+                setSelectedOrder((prev) =>
+                  prev && prev.id === savedReport.serviceOrderId
+                    ? { ...prev, hasTechnicalReport: true, technicalReportId: savedReport.id }
+                    : prev
+                );
+                setOrders((prev) =>
+                  prev.map((o) =>
+                    o.id === savedReport.serviceOrderId
+                      ? { ...o, hasTechnicalReport: true, technicalReportId: savedReport.id }
+                      : o
+                  )
+                );
+                setLaudosRefreshTrigger((n) => n + 1);
+              }}
+            />
+          )}
           <div className={cn(
             "bg-white border border-slate-200 rounded-2xl flex flex-col w-full",
             userRole === UserRole.TECHNICIAN
               ? "shadow-3xs"
-              : "max-w-4xl my-8 shadow-2xl max-h-[90vh]"
+              : "max-w-4xl my-8 shadow-2xl max-h-[90vh]",
+            isLaudoModalMode && selectedOrder && userRole !== UserRole.TECHNICIAN && "hidden"
           )}>
             {/* Header */}
             <div className={cn(
@@ -8888,6 +9509,36 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                {selectedOrder && userRole !== UserRole.TECHNICIAN && (() => {
+                  const reopenEligibility = getFinalizedReopenEligibility(selectedOrder, formStatus, formFinishedAt);
+                  return (
+                    <button
+                      type="button"
+                      disabled={!reopenEligibility.canReopen || isReopeningOrder}
+                      onClick={() => {
+                        if (!reopenEligibility.canReopen || isReopeningOrder) return;
+                        setReopenFeedback(null);
+                        setIsReopenConfirmOpen(prev => !prev);
+                      }}
+                      className={cn(
+                        "p-1.5 rounded-lg border transition-all flex items-center justify-center shadow-3xs",
+                        reopenEligibility.canReopen
+                          ? (isReopenConfirmOpen
+                              ? "bg-amber-500 text-white border-amber-600 cursor-pointer"
+                              : "bg-amber-50 hover:bg-amber-100 text-amber-700 border-amber-200/90 cursor-pointer")
+                          : "bg-slate-100 text-slate-300 border-slate-200/70 cursor-not-allowed"
+                      )}
+                      title={reopenEligibility.reason}
+                      aria-label={reopenEligibility.reason}
+                    >
+                      {isReopeningOrder ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-4 h-4" />
+                      )}
+                    </button>
+                  );
+                })()}
                 {selectedOrder && (
                   <button
                     type="button"
@@ -8904,6 +9555,8 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                   type="button"
                   onClick={() => {
                     setNextOsFeedback(null);
+                    setIsReopenConfirmOpen(false);
+                    setReopenFeedback(null);
                     if (userRole === UserRole.TECHNICIAN) {
                       setTechActiveTab('my_orders');
                     } else {
@@ -9019,6 +9672,62 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                   <button
                     type="button"
                     onClick={() => setNextOsFeedback(null)}
+                    className="p-0.5 text-emerald-600 hover:text-emerald-900 hover:bg-emerald-100 rounded transition-colors shrink-0 cursor-pointer"
+                    title="Fechar aviso"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {/* Banner de Confirmação de Reabertura de O.S. Finalizada (< 15 dias) */}
+              {isReopenConfirmOpen && selectedOrder && userRole !== UserRole.TECHNICIAN && (() => {
+                const reopenEligibility = getFinalizedReopenEligibility(selectedOrder, formStatus, formFinishedAt);
+                if (!reopenEligibility.canReopen) return null;
+                return (
+                  <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shadow-2xs text-xs">
+                    <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                      <RotateCcw className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                      <div>
+                        <p className="font-black uppercase tracking-wide text-amber-950 text-[11px]">
+                          Reabrir O.S. #{formOsNumber || (formId && !formId.startsWith('OS_') ? formId : '00000')}?
+                        </p>
+                        <p className="text-[11px] font-medium text-amber-900 mt-0.5">
+                          O status voltará para <strong>Em Aberto</strong> e a O.S. aceitará alterações novamente, preservando todos os dados já salvos.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                      <button
+                        type="button"
+                        disabled={isReopeningOrder}
+                        onClick={() => setIsReopenConfirmOpen(false)}
+                        className="px-2.5 py-1.5 bg-white hover:bg-amber-100/60 text-amber-900 border border-amber-300 rounded-lg text-[11px] font-bold transition-all cursor-pointer disabled:opacity-50"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isReopeningOrder}
+                        onClick={handleConfirmReopenFinalizedOrder}
+                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[11px] font-black uppercase tracking-wider transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        {isReopeningOrder ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
+                        <span>{isReopeningOrder ? 'Reabrindo...' : 'Confirmar Reabertura'}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+              {/* Banner de Sucesso após Reabertura */}
+              {reopenFeedback && (
+                <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-3 py-2 flex items-center justify-between gap-2.5 shadow-2xs text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="font-bold">{reopenFeedback}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReopenFeedback(null)}
                     className="p-0.5 text-emerald-600 hover:text-emerald-900 hover:bg-emerald-100 rounded transition-colors shrink-0 cursor-pointer"
                     title="Fechar aviso"
                   >
@@ -9268,6 +9977,44 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                         )}>
                           <div className="w-2.5 h-2.5 rounded-full bg-white shadow-2xs" />
                         </div>
+                      </button>
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between mb-0.5">
+                        <label className="text-[10px] font-bold uppercase text-slate-500 tracking-wider block">Laudo Técnico</label>
+                        {selectedOrder?.hasTechnicalReport && (
+                          <span className="text-[8px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200 uppercase">
+                            Salvo
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!selectedOrder}
+                        onClick={() => setIsLaudoModalMode(true)}
+                        className={cn(
+                          "w-full border rounded-lg py-1.5 px-2.5 flex items-center justify-between text-xs font-bold transition-all outline-none h-[34px]",
+                          !selectedOrder
+                            ? "bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed"
+                            : selectedOrder.hasTechnicalReport
+                              ? "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700 shadow-xs cursor-pointer"
+                              : "bg-blue-600 hover:bg-blue-700 text-white border-blue-700 shadow-xs cursor-pointer"
+                        )}
+                        title={
+                          !selectedOrder
+                            ? "Salve a O.S. primeiro para gerar o Laudo Técnico"
+                            : selectedOrder.hasTechnicalReport
+                              ? "Abrir, editar ou imprimir o Laudo Técnico salvo desta O.S."
+                              : "Gerar Laudo Técnico formal preenchido com os dados e fotos desta O.S."
+                        }
+                      >
+                        <div className="flex items-center gap-1.5 truncate">
+                          <FileCheck2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">
+                            {selectedOrder?.hasTechnicalReport ? 'ABRIR LAUDO' : 'GERAR LAUDO'}
+                          </span>
+                        </div>
+                        <ArrowRight className="w-3.5 h-3.5 shrink-0 opacity-85" />
                       </button>
                     </div>
                   </div>
@@ -9794,10 +10541,10 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                   <div className="flex items-center justify-between mb-1">
                     <label className="text-[10px] font-black uppercase text-slate-400 tracking-wider flex items-center gap-1.5">
                       <span>Diagnóstico Técnico</span>
-                      {userRole !== UserRole.TECHNICIAN && (
+                      {isDiagnosisLockedForAdmin && (
                         <span className="inline-flex items-center gap-1 text-[9px] font-bold text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-md">
                           <Lock className="w-2.5 h-2.5 text-amber-600" />
-                          Bloqueado p/ Administrativo (Exclusivo do Técnico)
+                          Bloqueado (Finalizado pelo Técnico)
                         </span>
                       )}
                       {isLockedForTech && (
@@ -9810,26 +10557,26 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                   </div>
                   <textarea
                     value={formDiagnosis}
-                    readOnly={userRole !== UserRole.TECHNICIAN || isLockedForTech}
-                    disabled={userRole !== UserRole.TECHNICIAN || isLockedForTech}
+                    readOnly={isDiagnosisDisabled}
+                    disabled={isDiagnosisDisabled}
                     onChange={(e) => setFormDiagnosis(e.target.value)}
                     rows={2}
                     placeholder={
-                      userRole !== UserRole.TECHNICIAN
-                        ? "Nenhum diagnóstico técnico registrado pelo técnico."
+                      isDiagnosisLockedForAdmin
+                        ? "Diagnóstico técnico registrado pelo técnico em campo."
                         : "EX: AR-CONDICIONADO MUITO SUJO E COM BAIXA DE GÁS..."
                     }
                     className={cn(
                       "w-full rounded-xl py-2 px-3 text-xs font-semibold outline-none transition-all uppercase",
-                      (userRole !== UserRole.TECHNICIAN || isLockedForTech)
+                      isDiagnosisDisabled
                         ? "bg-slate-100/90 border border-slate-200 text-slate-600 cursor-not-allowed select-none focus:ring-0 focus:border-slate-200"
                         : "bg-white border border-slate-200 text-slate-700 focus:ring-2 focus:ring-blue-500/10 focus:border-blue-500"
                     )}
                   />
-                  {userRole !== UserRole.TECHNICIAN && (
+                  {isDiagnosisLockedForAdmin && (
                     <p className="text-[10px] text-slate-400 mt-1 flex items-center gap-1 font-medium">
                       <Lock className="w-3 h-3 text-slate-400 shrink-0" />
-                      O diagnóstico técnico é preenchido exclusivamente pelo técnico em campo e é mantido sem alterações pela equipe administrativa.
+                      Diagnóstico preenchido em O.S. finalizada pelos técnicos (PWA/Android) e mantido sem alterações pela equipe administrativa.
                     </p>
                   )}
                 </div>
@@ -10133,7 +10880,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                               </div>
                               <div className="col-span-1 flex items-center justify-end gap-1">
                                 <span className="font-black text-slate-800 text-xs truncate">
-                                  R${srv.totalValue.toFixed(2)}
+                                  R${(Number(srv.totalValue) || 0).toFixed(2)}
                                 </span>
                                 <button
                                   type="button"
@@ -10337,7 +11084,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                               </div>
                               <div className="col-span-2 flex items-center justify-end gap-1.5 pr-1">
                                 <span className="font-black text-slate-800 text-xs whitespace-nowrap">
-                                  R$ {prod.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  R$ {(Number(prod.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                 </span>
                                 <button
                                   type="button"
@@ -10773,7 +11520,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
             <div className="border-t border-slate-150 px-6 py-4 bg-slate-50/70 rounded-b-2xl flex flex-wrap justify-between items-center gap-3">
               <div className="text-xs font-black text-slate-700 uppercase">
                 {userRole !== UserRole.TECHNICIAN && (
-                  `Total Geral OS: R$${(formServices.reduce((sum, item) => sum + item.totalValue, 0) + formProducts.reduce((sum, item) => sum + item.totalValue, 0)).toFixed(2)}`
+                  `Total Geral OS: R$${(formServices.reduce((sum, item) => sum + (Number(item.totalValue) || 0), 0) + formProducts.reduce((sum, item) => sum + (Number(item.totalValue) || 0), 0)).toFixed(2)}`
                 )}
                 {userRole === UserRole.TECHNICIAN && (
                   <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 font-bold">
@@ -11484,7 +12231,11 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
 
                   {/* Filtros Aplicados */}
                   <div className="border border-slate-300 p-2.5 print:p-1.5 bg-slate-50 rounded-sm text-[8.5px] grid grid-cols-2 gap-y-1">
-                    <div><span className="font-bold text-slate-600">Período:</span> {reportStartDate ? new Date(reportStartDate).toLocaleDateString('pt-BR') : 'Início'} a {reportEndDate ? new Date(reportEndDate).toLocaleDateString('pt-BR') : 'Fim'}</div>
+                    <div>
+                      <span className="font-bold text-slate-600">Período (Abertura):</span>{' '}
+                      {reportStartDate ? (parseFlexibleDate(reportStartDate)?.toLocaleDateString('pt-BR') || reportStartDate) : 'Início'} a{' '}
+                      {reportEndDate ? (parseFlexibleDate(reportEndDate)?.toLocaleDateString('pt-BR') || reportEndDate) : 'Fim'}
+                    </div>
                     <div><span className="font-bold text-slate-600">Cliente:</span> {reportClientId === 'all' ? 'Todos os Clientes' : (clients.find(c => c.id === reportClientId)?.name || '')}</div>
                     {(reportAppliedFilters.addressId !== 'all' || reportAppliedFilters.addressQuery) && (
                       <div className="col-span-2">
@@ -11571,7 +12322,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                                 {getStatusLabel(o.status).toUpperCase()}
                               </td>
                               <td className="p-1 border border-slate-300 text-right font-bold whitespace-nowrap align-top">
-                                R$ {o.totalValue.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                R$ {(Number(o.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                               </td>
                             </tr>
                           );

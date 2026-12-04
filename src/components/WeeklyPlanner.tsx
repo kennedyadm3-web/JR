@@ -288,10 +288,10 @@ export function WeeklyPlanner({
                                 >
                                   {record.client?.name || 'Cliente indefinido'}
                                 </span>
-                                {priorityAddressIds.has(record.addressId) && (
+                                {!isCompleted && priorityAddressIds.has(record.addressId) && (
                                   <div 
                                     className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-sm shadow-red-200 shrink-0 animate-pulse" 
-                                    title="Manutenção do mês anterior não foi concluída (Prioridade)" 
+                                    title="Prioridade: sem manutenção concluída no mês anterior (ou nunca realizada)" 
                                   />
                                 )}
                               </div>

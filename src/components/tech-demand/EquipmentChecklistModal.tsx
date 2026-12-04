@@ -526,7 +526,7 @@ export function EquipmentChecklistModal({
       equipmentId: eqId,
       checked: false,
       skipped: willBeSkipped,
-      justification: willBeSkipped ? (existing?.justification || '') : '',
+      justification: willBeSkipped ? (existing?.justification || 'Sala fechada') : '',
       notes: existing?.notes || '',
       requestedRemoval: false,
       checklistAnswers: resetAnswers,
@@ -850,7 +850,7 @@ export function EquipmentChecklistModal({
       if (!item.checked && !item.skipped) {
         invalidEquips.push(`${eqDisplay} - Máquina desmarcada / em branco`);
       } else if (item.skipped && (!item.justification || item.justification.trim().length < 3)) {
-        invalidEquips.push(`${eqDisplay} - Máquina pulada sem justificativa obrigatória`);
+        invalidEquips.push(`${eqDisplay} - Máquina marcada como Sala fechada sem justificativa obrigatória`);
       }
     });
 
@@ -1420,7 +1420,7 @@ export function EquipmentChecklistModal({
                             <span className="notranslate" translate="no">{isChecked ? 'Atendida' : 'Atender'}</span>
                           </button>
 
-                          {/* Botão Pular */}
+                          {/* Botão Sala fechada */}
                           <button
                             type="button"
                             translate="no"
@@ -1435,7 +1435,7 @@ export function EquipmentChecklistModal({
                                 : "bg-slate-100 text-slate-600 hover:bg-slate-200 border border-slate-200"
                             )}
                           >
-                            <span className="notranslate" translate="no">Pular</span>
+                            <span className="notranslate" translate="no">Sala fechada</span>
                           </button>
 
                           {/* Pequeno botão suave com o nome "Remover" */}
@@ -1525,12 +1525,12 @@ export function EquipmentChecklistModal({
                           </div>
                         )}
                         
-                        {/* AVISO E JUSTIFICATIVA CASO A MÁQUINA TENHA SIDO PULADA */}
+                        {/* AVISO E JUSTIFICATIVA CASO A MÁQUINA ESTEJA EM SALA FECHADA */}
                         {isSkipped && (
                           <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 space-y-1.5">
                             <label className="block text-[11px] font-black text-amber-900 uppercase tracking-wider flex items-center gap-1.5">
                               <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                              Justificativa Obrigatória (Por que esta máquina foi pulada?)*
+                              Motivo / Observação (Sala fechada)*
                             </label>
                             <input
                               type="text"

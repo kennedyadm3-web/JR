@@ -5,7 +5,7 @@ import { format, parseISO } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { COMPANIES_INFO, formatBtus, getRecordTimestamps } from './TechDemandView';
 import { CompanyLogo, getCompanyConfigFromCache } from './CompanyLogo';
-import { cn } from '../lib/utils';
+import { cn, formatDateFlexible, getSingleRecordAuthDate } from '../lib/utils';
 
 interface PMOCDocumentViewerModalProps {
   record: MaintenanceRecord;
@@ -20,23 +20,7 @@ interface PMOCDocumentViewerModalProps {
 }
 
 const formatDateSafe = (dateStr: string | null | undefined, formatStr: string = 'dd/MM/yyyy'): string => {
-  if (!dateStr) return '';
-  if ((formatStr.includes('HH') || formatStr.includes('mm')) && !dateStr.includes('T') && !dateStr.includes(' ') && !dateStr.includes(':')) {
-    return '';
-  }
-  try {
-    const parsed = parseISO(dateStr);
-    if (isNaN(parsed.getTime())) {
-      const fallbackDate = new Date(dateStr);
-      if (isNaN(fallbackDate.getTime())) {
-        return dateStr || '';
-      }
-      return format(fallbackDate, formatStr);
-    }
-    return format(parsed, formatStr);
-  } catch (err) {
-    return dateStr || '';
-  }
+  return formatDateFlexible(dateStr, formatStr);
 };
 
 export function PMOCDocumentViewerModal({
@@ -122,24 +106,9 @@ export function PMOCDocumentViewerModal({
 
   const formattedCycle = getFormattedCycleStr();
 
-  // Obter datas únicas de checklist
-  const uniqueDatesSet = new Set<string>();
-  if (record.checklist) {
-    record.checklist.forEach(item => {
-      if (item && item.checkedAt) {
-        try {
-          const dateStr = formatDateSafe(item.checkedAt, 'dd/MM/yyyy');
-          if (dateStr) uniqueDatesSet.add(dateStr);
-        } catch (e) {}
-      }
-    });
-  }
-  if (uniqueDatesSet.size === 0 && record.executionDate) {
-    uniqueDatesSet.add(formatDateSafe(record.executionDate, 'dd/MM/yyyy'));
-  }
-  const printDatesText = uniqueDatesSet.size > 0 
-    ? Array.from(uniqueDatesSet).sort().join(', ')
-    : (record.executionDate ? formatDateSafe(record.executionDate, 'dd/MM/yyyy') : (record.month ? formatDateSafe(record.month + '-01', 'MM/yyyy') : '-'));
+  // Obter uma única data canônica de atendimento/autenticação
+  const fallbackMonthStr = record.month ? formatDateSafe(record.month + '-01', 'MM/yyyy') : '-';
+  const printDatesText = getSingleRecordAuthDate(record, fallbackMonthStr);
 
   const handlePrintAction = () => {
     if (onPrint) {
@@ -401,10 +370,11 @@ export function PMOCDocumentViewerModal({
                         if (isSkipped) {
                           const just = (found.justification || '').trim();
                           const n = (found.notes || '').trim();
-                          if (just && n && just !== n) {
-                            obsValue = `${just} - ${n}`;
+                          const normalizedJust = just.toLowerCase() === 'sala fechada' ? '' : just;
+                          if (normalizedJust && n && normalizedJust !== n) {
+                            obsValue = `${normalizedJust} - ${n}`;
                           } else {
-                            obsValue = just || n || '';
+                            obsValue = normalizedJust || n || '';
                           }
                         } else {
                           obsValue = (found.notes || '').trim();
@@ -419,19 +389,15 @@ export function PMOCDocumentViewerModal({
                       if (isChecked && !isSkipped) {
                         let timeText = '';
                         if (found?.checkedAt) {
-                          try {
-                            timeText = ' ' + formatDateSafe(found.checkedAt, 'HH:mm');
-                          } catch (e) {
-                            if (found.checkedAt.includes('T')) {
-                              const parts = found.checkedAt.split('T')[1];
-                              if (parts) timeText = ' ' + parts.substring(0, 5);
-                            }
+                          const formattedTime = formatDateSafe(found.checkedAt, 'HH:mm');
+                          if (formattedTime) {
+                            timeText = ' ' + formattedTime;
                           }
                         }
                         statusText = `(APP: ${itemDate}${timeText} ${record.technician1 || 'Técnico'})`;
                       } else if (isSkipped) {
-                        // Máquina pulada: coluna de visto deve ficar em branco na folha de impressão
-                        statusText = '';
+                        // Máquina não realizada pelo técnico: exibir "Sala fechada" na folha de impressão
+                        statusText = 'SALA FECHADA';
                       }
 
                       return (
@@ -442,7 +408,7 @@ export function PMOCDocumentViewerModal({
                           <td className="p-1 border-r border-black uppercase">{eq.brand || '-'}</td>
                           <td className="p-1 border-r border-black text-center font-bold">{formatBtus(eq.btus)}</td>
                           <td className="p-1 border-r border-black text-center font-mono">{eq.patrimony || eq.id.slice(0, 6)}</td>
-                          <td className="p-1 border-r border-black text-[8px] uppercase font-normal">{isSkipped ? '' : (statusText || '-')}</td>
+                          <td className="p-1 border-r border-black text-[8px] uppercase font-normal">{statusText || '-'}</td>
                           <td className="p-1 text-[8px] font-semibold text-slate-800 break-words">{obsValue || '-'}</td>
                         </tr>
                       );

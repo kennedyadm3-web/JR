@@ -78,7 +78,15 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
   const [technicians, setTechnicians] = useState<Technician[]>([]);
   const [routeConfigs, setRouteConfigs] = useState<RouteConfiguration[]>([]);
   const [serviceCalls, setServiceCalls] = useState<ServiceCall[]>([]);
-  const [priorityAddressIds, setPriorityAddressIds] = useState<Set<string>>(new Set());
+  const priorityAddressIds = useMemo(() => {
+    const set = new Set<string>();
+    records.forEach(r => {
+      if (r.isPriority && r.addressId) {
+        set.add(r.addressId);
+      }
+    });
+    return set;
+  }, [records]);
   const [historyModal, setHistoryModal] = useState<{ isOpen: boolean; addressId: string; addressName: string; records: MaintenanceRecord[] } | null>(null);
   const [message, setMessage] = useState<{ text: string, type: 'success' | 'error' } | null>(null);
   const [modalState, setModalState] = useState<{
@@ -110,9 +118,7 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
     }, 7000);
 
     try {
-      const prevMonth = format(subMonths(startOfMonth(new Date(currentMonth + '-02')), 1), 'yyyy-MM');
-      
-      // Carrega os dados essenciais do mês atual com modo leve (sem baixar megabytes de fotos base64 desnecessárias)
+      // Carrega apenas os dados essenciais do mês atual (modo leve, sem baixar o mês anterior automaticamente)
       const [addrData, clientData, recordData, techData, callData, configData] = await Promise.all([
         dataService.getAddresses().catch(err => { console.error('Erro ao buscar endereços:', err); return []; }),
         dataService.getClients().catch(err => { console.error('Erro ao buscar clientes:', err); return []; }),
@@ -134,17 +140,8 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
       setRouteConfigs(configData);
       setServiceCalls(callData);
 
-      // Descongela a tela imediatamente para o usuário interagir com o cronograma sem espera!
       setLoading(false);
       clearTimeout(safetyTimeout);
-
-      // Carrega os alertas de prioridade do mês anterior em segundo plano sem travar a interface
-      dataService.getIncompleteAddressIds(prevMonth).then(missingPriority => {
-        setPriorityAddressIds(missingPriority);
-      }).catch(err => {
-        console.warn('Erro ao carregar prioridades do mês anterior em segundo plano:', err);
-      });
-
     } catch (e) {
       console.error('Erro ao carregar dados do cronograma:', e);
       setLoading(false);
@@ -166,22 +163,33 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
     setMessage(null);
     setLoading(true);
     try {
-      console.log('Iniciando geração de cronograma para:', currentMonth);
-      // Higienização prévia automática para garantir que não haja duplicações físicas de endereços
+      console.log('Iniciando sincronização de cronograma e prioridades para:', currentMonth);
+      // Higienização prévia para garantir que não haja duplicações físicas de endereços
       await dataService.deduplicateAndMergeAddresses().catch(err => console.warn('Aviso de higienização:', err));
       const prevMonth = format(subMonths(startOfMonth(new Date(currentMonth + '-02')), 1), 'yyyy-MM');
-      const count = await dataService.generateMonthSchedule(currentMonth, prevMonth);
-      
+      const result = await dataService.generateMonthSchedule(currentMonth, prevMonth);
+
       await loadData();
-      
-      if (count && count > 0) {
-        setMessage({ text: `${count} novos agendamentos gerados com sucesso!`, type: 'success' });
+
+      if (result.created > 0) {
+        setMessage({
+          text: `${result.created} novos agendamentos gerados e ${result.priorityCount} endereços marcados com prioridade (sem manutenção concluída no mês anterior)!`,
+          type: 'success'
+        });
+      } else if (result.priorityUpdated > 0) {
+        setMessage({
+          text: `Cronograma já completo. Prioridades atualizadas: ${result.priorityCount} endereços marcados como prioridade (${result.priorityUpdated} atualizados).`,
+          type: 'success'
+        });
       } else {
-        setMessage({ text: 'Todos os endereços já estão programados para este mês ou não há endereços cadastrados.', type: 'success' });
+        setMessage({
+          text: `Todos os endereços já estão sincronizados (${result.priorityCount} marcados como prioridade).`,
+          type: 'success'
+        });
       }
     } catch (error: any) {
       console.error('Erro detalhado:', error);
-      setMessage({ text: 'Erro ao gerar cronograma: ' + (error.message || 'Erro desconhecido'), type: 'error' });
+      setMessage({ text: 'Erro ao sincronizar cronograma: ' + (error.message || 'Erro desconhecido'), type: 'error' });
     } finally {
       setLoading(false);
     }
@@ -191,8 +199,13 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
     setMessage(null);
     setLoading(true);
     try {
+      const prevMonth = format(subMonths(startOfMonth(new Date(currentMonth + '-02')), 1), 'yyyy-MM');
+      const result = await dataService.syncMonthPriorities(currentMonth, prevMonth);
       await loadData();
-      setMessage({ text: 'Sinais de prioridade atualizados com sucesso com base nas conclusões do mês anterior!', type: 'success' });
+      setMessage({
+        text: `Prioridades sincronizadas com sucesso! ${result.priorityCount} endereço(s) marcados como prioridade (${result.updated} registro(s) atualizados com base no mês anterior).`,
+        type: 'success'
+      });
     } catch (error) {
       console.error(error);
       setMessage({ text: 'Erro ao atualizar sinais de prioridade.', type: 'error' });
@@ -867,7 +880,7 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
               <button 
                 onClick={handleGenerate}
                 disabled={loading}
-                title="Sincronizar todos os endereços ativos para este mês (adiciona apenas os faltantes)"
+                title="Sincronizar todos os endereços ativos e atualizar os alertas vermelhos de prioridade com base no mês anterior"
                 className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-medium text-sm flex items-center gap-2 transition-all disabled:opacity-50"
               >
                 {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCw className="w-4 h-4" />}
@@ -916,7 +929,13 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
           <p className="text-gray-500">Carregando dados do cronograma...</p>
         </div>
       ) : viewMode === 'macro' ? (
-        <MacroTable currentMonthStr={currentMonth} addresses={addresses} clients={clients} routeConfigs={routeConfigs} />
+        <MacroTable
+          currentMonthStr={currentMonth}
+          addresses={addresses}
+          clients={clients}
+          routeConfigs={routeConfigs}
+          searchTerm={search}
+        />
       ) : viewMode === 'weekly' ? (
         <WeeklyPlanner
           records={records}
@@ -1005,8 +1024,11 @@ export default function ScheduleView({ managerClientId, userRole }: Props) {
                             <div className="flex flex-col">
                               <div className="flex items-center gap-2">
                                 <span className={cn("font-bold text-sm uppercase", record.status === MaintenanceStatus.COMPLETED ? "text-gray-400 line-through" : "text-gray-900")}>{record.client?.name}</span>
-                                {priorityAddressIds.has(record.addressId) && (
-                                  <div className="w-2 h-2 rounded-full bg-red-500 shadow-sm shadow-red-200" title="Manutenção do mês anterior não foi concluída" />
+                                {record.status !== MaintenanceStatus.COMPLETED && priorityAddressIds.has(record.addressId) && (
+                                  <div
+                                    className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-sm shadow-red-200 shrink-0"
+                                    title="Prioridade: sem manutenção concluída no mês anterior (ou nunca realizada)"
+                                  />
                                 )}
                               </div>
                               <span 

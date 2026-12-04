@@ -63,6 +63,7 @@ const TechProductionView = lazy(() => import('./components/TechProductionView'))
 const TechMobileExpenseView = lazy(() => import('./components/TechMobileExpenseView'));
 const PendingApprovalScreen = lazy(() => import('./components/PendingApprovalScreen'));
 const PublicOSSignatureView = lazy(() => import('./components/PublicOSSignatureView'));
+const PublicServiceCallsView = lazy(() => import('./components/PublicServiceCallsView'));
 
 const ViewLoadingFallback = () => (
   <div className="h-full min-h-[280px] flex flex-col items-center justify-center gap-3 text-slate-400">
@@ -96,6 +97,17 @@ export default function App() {
     return (
       <Suspense fallback={<ViewLoadingFallback />}>
         <PublicOSSignatureView token={publicSignToken} />
+      </Suspense>
+    );
+  }
+
+  // Verifica se a URL possui token do painel externo somente leitura de chamados (ex: ?chamadosToken=xyz)
+  const publicCallsToken = urlParams.get('chamadosToken') || urlParams.get('callsToken') || urlParams.get('painelChamados');
+
+  if (publicCallsToken) {
+    return (
+      <Suspense fallback={<ViewLoadingFallback />}>
+        <PublicServiceCallsView token={publicCallsToken} />
       </Suspense>
     );
   }

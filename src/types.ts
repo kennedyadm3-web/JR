@@ -63,6 +63,48 @@ export interface ServiceCall {
   addressLabel?: string;
 }
 
+export interface PublicServiceCallUpdate {
+  authorName: string;
+  content: string;
+  createdAtIso: string;
+}
+
+export interface PublicServiceCallItem {
+  id: string;
+  clientName: string;
+  addressLabel: string;
+  routeName: string;
+  routeNumber: string;
+  description: string;
+  status: ServiceCallStatus;
+  priority: ServiceCallPriority;
+  isWorkshop?: boolean;
+  linkedOsNumber?: string;
+  createdAtIso: string;
+  forecastDate?: string;
+  resolvedAtIso?: string;
+  resolutionNotes?: string;
+  commentsCount: number;
+  recentUpdates?: PublicServiceCallUpdate[];
+}
+
+export interface PublicCallsShareBoard {
+  token: string;
+  enabled: boolean;
+  title: string;
+  updatedAt?: any;
+  updatedAtIso?: string;
+  updatedByName?: string;
+  totalCalls: number;
+  openCount: number;
+  inProgressCount: number;
+  resolvedCount: number;
+  cancelledCount: number;
+  highPriorityCount: number;
+  workshopCount: number;
+  items: PublicServiceCallItem[];
+}
+
 export enum UserRole {
   ADMIN = 'admin',
   ASSISTANT = 'assistant',
@@ -225,6 +267,8 @@ export interface MaintenanceRecord {
   attachments?: Attachment[];
   status: MaintenanceStatus;
   routeStatus?: MaintenanceStatus;
+  isPriority?: boolean; // Marcado manualmente na sincronização quando o endereço não teve manutenção concluída no mês anterior (incluindo nunca realizados)
+  prioritySyncedAt?: string;
   notes?: string;
   plannedDate?: string;
   plannedDates?: string[];
@@ -367,6 +411,20 @@ export interface Technician {
   connectionStatus?: TechnicianConnectionStatus;
 }
 
+export interface TechnicianDailyUsageSummary {
+  date: string;           // 'YYYY-MM-DD'
+  reads: number;
+  writes: number;
+  deletes: number;
+  queries: number;
+  cacheHits: number;
+  docBytes: number;
+  imageBytes: number;
+  avgLatencyMs: number;
+  topCollection: string;
+  reportedAt: string;     // ISO timestamp
+}
+
 export interface TechnicianConnectionStatus {
   technicianId: string; // ID, PIN or short name
   technicianName: string;
@@ -382,6 +440,7 @@ export interface TechnicianConnectionStatus {
   deviceInfo?: string;
   appVersion?: string;
   platform?: string;
+  dailyUsage?: TechnicianDailyUsageSummary;
   updatedAt?: any;
 }
 
@@ -609,7 +668,56 @@ export interface ServiceOrder {
   shareSignatureCreatedAt?: string; // Data/hora em que o link de assinatura foi gerado
   shareSignatureExpiresAt?: string; // Data/hora de expiração do link (48h de validade)
   linkedWorkshopCallId?: string; // ID do chamado de oficina gerado automaticamente ao ativar isWorkshop
+  hasTechnicalReport?: boolean; // Indica que já existe um Laudo Técnico salvo para esta O.S.
+  technicalReportId?: string; // ID do Laudo Técnico vinculado
   createdAt: any;
+  updatedAt?: any;
+}
+
+export interface TechnicalReportPhoto {
+  url: string;
+  caption?: string;
+}
+
+export interface TechnicalReport {
+  id: string;
+  serviceOrderId: string;
+  osNumber: string;
+  externalOs?: string;
+  serviceCompany?: string;
+  clientId: string;
+  clientName: string;
+  clientCnpj?: string;
+  addressId?: string;
+  addressLabel: string;
+  equipmentId?: string;
+  equipmentName?: string;
+  equipmentBrand?: string;
+  equipmentBtus?: string;
+  equipmentSector?: string;
+  equipmentPatrimony?: string;
+  verdict?: string;
+  defectPresented: string;
+  inspectionPerformed: string;
+  recommendedSolution: string;
+  issueDate: string; // YYYY-MM-DD
+  photos: TechnicalReportPhoto[];
+  technicianNames: string;
+  techSignature?: string;
+  authenticatedTeam?: string;
+  clientRepresentative?: string;
+  clientRepresentativeMatricula?: string;
+  clientRepresentativeRole?: string;
+  clientSignature?: string;
+  clientSignatureDate?: string;
+  coordinatorName: string;
+  coordinatorRole?: string;
+  coordinatorSignature?: string;
+  engineerName?: string;
+  engineerTitle?: string;
+  engineerCrea?: string;
+  createdByName?: string;
+  createdAt?: any;
   updatedAt?: any;
 }
 

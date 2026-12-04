@@ -313,8 +313,76 @@
         "deviceInfo": { "type": "string", "maxLength": 256 },
         "appVersion": { "type": "string", "maxLength": 64 },
         "platform": { "type": "string", "maxLength": 32 },
+        "dailyUsage": { "type": "object", "description": "Compact daily database read/write/traffic summary piggybacked on existing technician heartbeats." },
         "updatedAt": { "type": "string", "format": "date-time" }
       }
+    },
+    "PublicCallsShareBoard": {
+      "title": "Public Calls Share Board",
+      "description": "Token-gated read-only snapshot of service calls shared externally with executives without login.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "title": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedByName": { "type": "string", "maxLength": 120 },
+        "totalCalls": { "type": "integer" },
+        "openCount": { "type": "integer" },
+        "inProgressCount": { "type": "integer" },
+        "resolvedCount": { "type": "integer" },
+        "cancelledCount": { "type": "integer" },
+        "highPriorityCount": { "type": "integer" },
+        "workshopCount": { "type": "integer" },
+        "items": { "type": "array", "description": "Sanitized read-only summary list of up to 500 service calls." }
+      },
+      "required": ["enabled", "title", "totalCalls", "openCount", "inProgressCount", "resolvedCount", "cancelledCount", "highPriorityCount", "workshopCount", "items", "updatedAt"]
+    },
+    "TechnicalReport": {
+      "title": "Technical Report (Laudo Técnico)",
+      "description": "Formal technical inspection report generated from a Service Order for condemned or discontinued equipment.",
+      "type": "object",
+      "properties": {
+        "serviceOrderId": { "type": "string", "maxLength": 128 },
+        "osNumber": { "type": "string", "maxLength": 64 },
+        "externalOs": { "type": "string", "maxLength": 64 },
+        "serviceCompany": { "type": "string", "maxLength": 64 },
+        "clientId": { "type": "string", "maxLength": 128 },
+        "clientName": { "type": "string", "maxLength": 200 },
+        "clientCnpj": { "type": "string", "maxLength": 40 },
+        "addressId": { "type": "string", "maxLength": 128 },
+        "addressLabel": { "type": "string", "maxLength": 300 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentName": { "type": "string", "maxLength": 160 },
+        "equipmentBrand": { "type": "string", "maxLength": 120 },
+        "equipmentBtus": { "type": "string", "maxLength": 64 },
+        "equipmentSector": { "type": "string", "maxLength": 160 },
+        "equipmentPatrimony": { "type": "string", "maxLength": 80 },
+        "verdict": { "type": "string", "maxLength": 200 },
+        "defectPresented": { "type": "string", "maxLength": 4000 },
+        "inspectionPerformed": { "type": "string", "maxLength": 4000 },
+        "recommendedSolution": { "type": "string", "maxLength": 4000 },
+        "issueDate": { "type": "string", "maxLength": 32 },
+        "photos": { "type": "array", "description": "Up to 8 selected evidence photos with optional captions." },
+        "technicianNames": { "type": "string", "maxLength": 240 },
+        "techSignature": { "type": "string" },
+        "authenticatedTeam": { "type": "string", "maxLength": 500 },
+        "clientRepresentative": { "type": "string", "maxLength": 160 },
+        "clientRepresentativeMatricula": { "type": "string", "maxLength": 80 },
+        "clientRepresentativeRole": { "type": "string", "maxLength": 120 },
+        "clientSignature": { "type": "string" },
+        "clientSignatureDate": { "type": "string", "maxLength": 64 },
+        "coordinatorName": { "type": "string", "maxLength": 160 },
+        "coordinatorRole": { "type": "string", "maxLength": 120 },
+        "coordinatorSignature": { "type": "string" },
+        "engineerName": { "type": "string", "maxLength": 160 },
+        "engineerTitle": { "type": "string", "maxLength": 120 },
+        "engineerCrea": { "type": "string", "maxLength": 80 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["serviceOrderId", "osNumber", "clientId", "clientName", "addressLabel", "defectPresented", "inspectionPerformed", "recommendedSolution", "issueDate", "photos", "technicianNames", "coordinatorName", "updatedAt"]
     }
   },
   "firestore": {
@@ -397,6 +465,14 @@
     "technicianConnections": {
         "schema": "TechnicianConnection",
         "description": "Real-time connection telemetry and instant ping/pong checks between admin panel and technician devices."
+    },
+    "publicCallsShares": {
+        "schema": "PublicCallsShareBoard",
+        "description": "Token-gated read-only service calls board shared externally with directors without login."
+    },
+    "technicalReports": {
+        "schema": "TechnicalReport",
+        "description": "Formal technical reports (Laudos Técnicos) generated from Service Orders."
     }
   }
 }

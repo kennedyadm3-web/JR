@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Clock, Shield, Smartphone, Wrench, Volume2, Sparkles } from 'lucide-react';
+import { Clock, Shield, Smartphone, Wrench, Volume2, Database } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { UserRole, UserProfile } from '../types';
 import HistoryView from './HistoryView';
@@ -55,9 +55,9 @@ export default function SettingsView({ userRole, userProfile, onProfileUpdate }:
     },
     {
       id: 'usage',
-      label: 'Uso & IA',
-      icon: Sparkles,
-      allowed: true,
+      label: 'Consumo & Banco',
+      icon: Database,
+      allowed: isDocAdmin || isDocSupport,
     },
   ];
 
@@ -71,7 +71,7 @@ export default function SettingsView({ userRole, userProfile, onProfileUpdate }:
   if (allowedTabs.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center p-8 text-center bg-white rounded-2xl border border-gray-100 shadow-xs h-64">
-        <Shield className="w-10 h-10 text-gray-400 mb-3 animate-pulse" />
+        <Shield className="w-10 h-10 text-gray-400 mb-3" />
         <h3 className="text-lg font-bold text-gray-900 mb-1">Acesso não autorizado</h3>
         <p className="text-sm text-gray-500 max-w-sm">
           Você não tem permissão para visualizar as configurações do sistema.
@@ -84,7 +84,7 @@ export default function SettingsView({ userRole, userProfile, onProfileUpdate }:
     <div id="settings-view-container" className="flex flex-col h-full space-y-6">
       <div className="flex flex-col gap-1">
         <h1 className="text-2xl font-black text-gray-950 tracking-tight">Configurações</h1>
-        <p className="text-sm text-gray-500">Gerencie os usuários do sistema, audite o histórico de alterações, ajuste o uso de recursos de IA e configure dispositivos móveis.</p>
+        <p className="text-sm text-gray-500">Gerencie os usuários do sistema, audite o histórico de alterações, acompanhe o consumo do banco de dados e configure dispositivos móveis.</p>
       </div>
 
       {/* Tabs Selector */}

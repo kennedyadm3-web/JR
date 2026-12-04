@@ -17,7 +17,7 @@ import {
 } from 'docx';
 import { MaintenanceRecord, Address, Client, Equipment, Technician, MaintenanceStatus, UserRole } from '../types';
 import { FileText, Search, MapPin, CheckCircle, Printer, Filter, Settings, History, Info, ChevronRight, X, Briefcase, FileSignature, BookOpen, Trash2, ChevronDown, ChevronUp, CheckSquare, Square, Calendar, UserCheck, Save, Check, RotateCcw, RefreshCw, Table as TableIcon } from 'lucide-react';
-import { cn } from '../lib/utils';
+import { cn, formatDateFlexible, getSingleRecordAuthDate } from '../lib/utils';
 import { format, parseISO } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { dataService } from '../services/dataService';
@@ -1755,36 +1755,8 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       .filter(eq => eq.addressId === record.addressId)
       .sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }));
 
-    // Calcular as datas de execução de forma única
-    const uniqueDatesSet = new Set<string>();
-    if (record.checklist) {
-      record.checklist.forEach(item => {
-        if (item && item.checkedAt) {
-          try {
-            const d = new Date(item.checkedAt);
-            if (!isNaN(d.getTime())) {
-              const day = String(d.getDate()).padStart(2, '0');
-              const m = String(d.getMonth() + 1).padStart(2, '0');
-              const y = d.getFullYear();
-              uniqueDatesSet.add(`${day}/${m}/${y}`);
-            }
-          } catch (e) {}
-        }
-      });
-    }
-    if (uniqueDatesSet.size === 0 && record.executionDate) {
-      try {
-        const d = parseISO(record.executionDate);
-        if (!isNaN(d.getTime())) {
-          const day = String(d.getDate()).padStart(2, '0');
-          const m = String(d.getMonth() + 1).padStart(2, '0');
-          const y = d.getFullYear();
-          uniqueDatesSet.add(`${day}/${m}/${y}`);
-        }
-      } catch (e) {}
-    }
-    const uniquePrintDates = Array.from(uniqueDatesSet).sort();
-    const printDatesText = uniquePrintDates.length > 0 ? uniquePrintDates.join(', ') : 'Nenhuma data registrada';
+    // Calcular uma única data canônica de execução/autenticação
+    const printDatesText = getSingleRecordAuthDate(record, 'Nenhuma data registrada');
 
     // Gerar Logo Base64 dinamicamente usando Canvas HTML5 (ou usar imagem anexada se houver)
     const getCompanyLogoBase64 = (companyKey: string): string => {
@@ -2210,10 +2182,11 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
         if (isSkipped) {
           const just = (found.justification || '').trim();
           const n = (found.notes || '').trim();
-          if (just && n && just !== n) {
-            obsValue = `${just} - ${n}`;
+          const normalizedJust = just.toLowerCase() === 'sala fechada' ? '' : just;
+          if (normalizedJust && n && normalizedJust !== n) {
+            obsValue = `${normalizedJust} - ${n}`;
           } else {
-            obsValue = just || n || '';
+            obsValue = normalizedJust || n || '';
           }
         } else {
           obsValue = (found.notes || '').trim();
@@ -2221,63 +2194,22 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       }
       
       let statusText = '';
-      let itemDate = '';
-      
-      if (found?.checkedAt) {
-        try {
-          const d = new Date(found.checkedAt);
-          if (!isNaN(d.getTime())) {
-            const day = String(d.getDate()).padStart(2, '0');
-            const m = String(d.getMonth() + 1).padStart(2, '0');
-            const y = d.getFullYear();
-            itemDate = `${day}/${m}/${y}`;
-          }
-        } catch (e) {}
-      }
-      
-      if (!itemDate) {
-        if (record.executionDate) {
-          try {
-            const d = parseISO(record.executionDate);
-            if (!isNaN(d.getTime())) {
-              const day = String(d.getDate()).padStart(2, '0');
-              const m = String(d.getMonth() + 1).padStart(2, '0');
-              const y = d.getFullYear();
-              itemDate = `${day}/${m}/${y}`;
-            }
-          } catch (e) {}
-        } else {
-          const d = new Date();
-          const day = String(d.getDate()).padStart(2, '0');
-          const m = String(d.getMonth() + 1).padStart(2, '0');
-          const y = d.getFullYear();
-          itemDate = `${day}/${m}/${y}`;
-        }
-      }
-      
+      const itemDate =
+        (found?.checkedAt ? formatDateFlexible(found.checkedAt, 'dd/MM/yyyy') : '') ||
+        (record.executionDate ? formatDateFlexible(record.executionDate, 'dd/MM/yyyy') : '') ||
+        format(new Date(), 'dd/MM/yyyy');
+
       if (isChecked && !isSkipped) {
         let timeText = '';
         if (found?.checkedAt) {
-          try {
-            const d = new Date(found.checkedAt);
-            if (!isNaN(d.getTime())) {
-              const hrs = String(d.getHours()).padStart(2, '0');
-              const mins = String(d.getMinutes()).padStart(2, '0');
-              timeText = ` ${hrs}:${mins}`;
-            }
-          } catch (e) {
-            if (found.checkedAt.includes('T')) {
-              const parts = found.checkedAt.split('T')[1];
-              if (parts) {
-                timeText = ' ' + parts.substring(0, 5);
-              }
-            }
+          const formattedTime = formatDateFlexible(found.checkedAt, 'HH:mm');
+          if (formattedTime) {
+            timeText = ' ' + formattedTime;
           }
         }
         statusText = `(APP: ${itemDate}${timeText} ${record.technician1 || 'Técnico'})`;
       } else if (isSkipped) {
-        // Máquina pulada: coluna de visto deve ficar em branco
-        statusText = '';
+        statusText = 'SALA FECHADA';
       } else {
         statusText = '';
       }
@@ -2318,7 +2250,7 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
 
         // Estilos para coluna do visto (L)
         if (col === 'L' && statusText !== '') {
-          if (statusText.includes('PULADO')) {
+          if (statusText.includes('SALA FECHADA') || statusText.includes('PULADO')) {
             cell.font = { name: 'Arial', size: 8, bold: true, color: { argb: 'FFD97706' } }; // Âmbar
           } else {
             cell.font = { name: 'Arial', size: 8, color: { argb: 'FF111827' } };
@@ -2559,36 +2491,8 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       .filter(eq => eq.addressId === record.addressId)
       .sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }));
 
-    // Calcular as datas de execução de forma única
-    const uniqueDatesSet = new Set<string>();
-    if (record.checklist) {
-      record.checklist.forEach(item => {
-        if (item && item.checkedAt) {
-          try {
-            const d = new Date(item.checkedAt);
-            if (!isNaN(d.getTime())) {
-              const day = String(d.getDate()).padStart(2, '0');
-              const m = String(d.getMonth() + 1).padStart(2, '0');
-              const y = d.getFullYear();
-              uniqueDatesSet.add(`${day}/${m}/${y}`);
-            }
-          } catch (e) {}
-        }
-      });
-    }
-    if (uniqueDatesSet.size === 0 && record.executionDate) {
-      try {
-        const d = parseISO(record.executionDate);
-        if (!isNaN(d.getTime())) {
-          const day = String(d.getDate()).padStart(2, '0');
-          const m = String(d.getMonth() + 1).padStart(2, '0');
-          const y = d.getFullYear();
-          uniqueDatesSet.add(`${day}/${m}/${y}`);
-        }
-      } catch (e) {}
-    }
-    const uniquePrintDates = Array.from(uniqueDatesSet).sort();
-    const printDatesText = uniquePrintDates.length > 0 ? uniquePrintDates.join(', ') : 'Nenhuma data registrada';
+    // Calcular uma única data canônica de execução/autenticação
+    const printDatesText = getSingleRecordAuthDate(record, 'Nenhuma data registrada');
 
     // Gerar Logo Base64 dinamicamente usando Canvas HTML5 (ou usar imagem anexada se houver)
     const getCompanyLogoBase64 = (companyKey: string): string => {
@@ -2770,20 +2674,7 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
     };
 
     const formatDateSafe = (dateStr: string | null | undefined, formatStr: string = 'dd/MM/yyyy'): string => {
-      if (!dateStr) return '';
-      try {
-        const parsed = parseISO(dateStr);
-        if (isNaN(parsed.getTime())) {
-          const fallbackDate = new Date(dateStr);
-          if (isNaN(fallbackDate.getTime())) {
-            return dateStr || '';
-          }
-          return format(fallbackDate, formatStr);
-        }
-        return format(parsed, formatStr);
-      } catch (e) {
-        return dateStr || '';
-      }
+      return formatDateFlexible(dateStr, formatStr);
     };
 
     const formatBtusValue = (btuVal: any): string => {
@@ -3052,10 +2943,11 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
         if (isSkipped) {
           const just = (found.justification || '').trim();
           const n = (found.notes || '').trim();
-          if (just && n && just !== n) {
-            obsValue = `${just} - ${n}`;
+          const normalizedJust = just.toLowerCase() === 'sala fechada' ? '' : just;
+          if (normalizedJust && n && normalizedJust !== n) {
+            obsValue = `${normalizedJust} - ${n}`;
           } else {
-            obsValue = just || n || '';
+            obsValue = normalizedJust || n || '';
           }
         } else {
           obsValue = (found.notes || '').trim();
@@ -3070,17 +2962,14 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       if (isChecked && !isSkipped) {
         let timeText = '';
         if (found?.checkedAt) {
-          try {
-            const parts = found.checkedAt.split('T');
-            if (parts.length === 2) {
-              timeText = ' ' + parts[1].substring(0, 5);
-            }
-          } catch (e) {}
+          const formattedTime = formatDateSafe(found.checkedAt, 'HH:mm');
+          if (formattedTime) {
+            timeText = ' ' + formattedTime;
+          }
         }
         statusText = `(APP: ${itemDate}${timeText} ${record.technician1 || 'TÉCNICO'})`;
       } else if (isSkipped) {
-        // Máquina pulada: coluna de visto deve ficar em branco
-        statusText = '';
+        statusText = 'SALA FECHADA';
       } else {
         statusText = 'PENDENTE';
       }
@@ -3092,8 +2981,8 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
         statusBg = "FEE2E2"; // Vermelho claro
         statusFg = "DC2626"; // Vermelho escuro
       } else if (isSkipped) {
-        statusBg = "FFFFFF"; // Branco
-        statusFg = "000000";
+        statusBg = "FEF3C7"; // Âmbar suave
+        statusFg = "92400E"; // Âmbar escuro
       }
 
       equipTableRows.push(

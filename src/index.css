@@ -160,6 +160,58 @@
       -webkit-print-color-adjust: exact !important;
       print-color-adjust: exact !important;
     }
+
+    /* Isolamento absoluto para impressão exclusiva do Calendário de Rotas de Viagem */
+    body.printing-travel-calendar-only > *:not(#travel-routes-calendar-print-root) {
+      display: none !important;
+      visibility: hidden !important;
+      height: 0 !important;
+      min-height: 0 !important;
+      max-height: 0 !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: none !important;
+      overflow: hidden !important;
+    }
+
+    body.printing-travel-calendar-only #travel-routes-calendar-print-root {
+      display: block !important;
+      visibility: visible !important;
+      position: static !important;
+      width: 100% !important;
+      height: auto !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      background: #ffffff !important;
+      color: #0f172a !important;
+      overflow: visible !important;
+    }
+
+    /* Isolamento absoluto para impressão exclusiva do Laudo Técnico A4 */
+    body.printing-technical-report-only > *:not(#technical-report-print-root) {
+      display: none !important;
+      visibility: hidden !important;
+      height: 0 !important;
+      min-height: 0 !important;
+      max-height: 0 !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: none !important;
+      overflow: hidden !important;
+    }
+
+    body.printing-technical-report-only #technical-report-print-root {
+      display: block !important;
+      visibility: visible !important;
+      position: static !important;
+      width: 100% !important;
+      height: auto !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      background: #ffffff !important;
+      color: #0f172a !important;
+      overflow: visible !important;
+    }
   }
 
   /* Proteção global de renderização para cabeçalhos de folha de atendimento em tela e impressão */

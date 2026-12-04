@@ -139,10 +139,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number = 2000): Promise<T> {
   });
 }
 
-async function robustSetDoc(col: string, id: string, data: any) {
+async function robustSetDoc(col: string, id: string, data: any, merge: boolean = true) {
   try {
-    // Try Admin first
-    await withTimeout(dbAdmin.collection(col).doc(id).set(prepareData(data, 'admin')), 1500);
+    // Try Admin first (sempre com merge por padrão para nunca apagar campos existentes por acidente)
+    await withTimeout(dbAdmin.collection(col).doc(id).set(prepareData(data, 'admin'), { merge }), 1500);
   } catch (err: any) {
     if (err.message && err.message.includes("PERMISSION_DENIED")) {
       console.log(`[Firebase Server] Admin set for ${col}/${id} delegated to Client SDK due to backend limits.`);
@@ -152,7 +152,7 @@ async function robustSetDoc(col: string, id: string, data: any) {
     try {
       console.log(`[Firebase] Trying Client SDK workaround for set ${col}/${id}`);
       const docRef = clientDoc(dbClient, col, id);
-      await withTimeout(clientSetDoc(docRef, prepareData(data, 'client')), 1500);
+      await withTimeout(clientSetDoc(docRef, prepareData(data, 'client'), { merge }), 1500);
     } catch (clientErr: any) {
       if (clientErr.message && clientErr.message.includes("PERMISSION_DENIED")) {
         console.log(`[Firebase Server] Client workaround set for ${col}/${id} delegated to authenticated frontend connection.`);
@@ -683,15 +683,40 @@ async function startServer() {
       let signatureExternalized = false;
       if (osDocData.mediaExternalized) {
         try {
-          await dbAdmin
-            .collection("serviceOrders")
-            .doc(osIdFound)
-            .collection("media")
-            .doc("attachments")
-            .set({ clientSignature: cleanSignature, updatedAt: SERVER_TIMESTAMP }, { merge: true });
+          await withTimeout(
+            dbAdmin
+              .collection("serviceOrders")
+              .doc(osIdFound)
+              .collection("media")
+              .doc("attachments")
+              .set(
+                {
+                  clientSignature: cleanSignature,
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp()
+                },
+                { merge: true }
+              ),
+            2000
+          );
           signatureExternalized = true;
         } catch (mediaSaveErr: any) {
-          console.warn(`[Server] Fallback para salvar assinatura inline na O.S. ${osIdFound}:`, mediaSaveErr?.message);
+          try {
+            const mediaRef = clientDoc(dbClient, "serviceOrders", osIdFound, "media", "attachments");
+            await withTimeout(
+              clientSetDoc(
+                mediaRef,
+                {
+                  clientSignature: cleanSignature,
+                  updatedAt: clientServerTimestamp()
+                },
+                { merge: true }
+              ),
+              2000
+            );
+            signatureExternalized = true;
+          } catch (clientMediaErr: any) {
+            console.warn(`[Server] Fallback para salvar assinatura inline na O.S. ${osIdFound}:`, mediaSaveErr?.message, clientMediaErr?.message);
+          }
         }
       }
 
@@ -709,7 +734,8 @@ async function startServer() {
         updatedAt: SERVER_TIMESTAMP
       };
 
-      await robustSetDoc("serviceOrders", osIdFound, updateData);
+      // CRÍTICO: usar robustUpdateDoc (nunca set sem merge) para não sobrescrever os demais campos da O.S.
+      await robustUpdateDoc("serviceOrders", osIdFound, updateData);
 
       return res.json({
         success: true,

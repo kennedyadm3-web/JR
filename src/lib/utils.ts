@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import { format, parseISO } from 'date-fns';
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -225,5 +226,154 @@ export function getCanonicalRouteName(rawRoute?: string, routeConfigs: any[] = [
 
   return cleanStr;
 }
+
+/**
+ * Faz parsing seguro de strings de data tanto no padrão brasileiro (dd/MM/yyyy [HH:mm[:ss]])
+ * quanto no padrão ISO-8601 (yyyy-MM-dd[THH:mm:ss...]), evitando inversão dia/mês ou Invalid Date.
+ */
+export function parseFlexibleDate(dateStr: string | null | undefined): Date | null {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const trimmed = dateStr.trim();
+  if (!trimmed) return null;
+
+  // 1. Formato brasileiro: dd/MM/yyyy ou dd/MM/yyyy HH:mm[:ss] (também aceita "às")
+  const brMatch = trimmed.match(
+    /^(\d{2})\/(\d{2})\/(\d{4})(?:[\sT]+(?:às\s+)?(\d{2}):(\d{2})(?::(\d{2}))?)?$/i
+  );
+  if (brMatch) {
+    const day = parseInt(brMatch[1], 10);
+    const month = parseInt(brMatch[2], 10);
+    const year = parseInt(brMatch[3], 10);
+    const hour = brMatch[4] ? parseInt(brMatch[4], 10) : 0;
+    const minute = brMatch[5] ? parseInt(brMatch[5], 10) : 0;
+    const second = brMatch[6] ? parseInt(brMatch[6], 10) : 0;
+    const d = new Date(year, month - 1, day, hour, minute, second);
+    if (
+      !isNaN(d.getTime()) &&
+      d.getFullYear() === year &&
+      d.getMonth() === month - 1 &&
+      d.getDate() === day
+    ) {
+      return d;
+    }
+    return null;
+  }
+
+  // 2. Formato ISO somente data (yyyy-MM-dd) — evita deslocamento de fuso UTC
+  const isoDateOnly = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDateOnly) {
+    const year = parseInt(isoDateOnly[1], 10);
+    const month = parseInt(isoDateOnly[2], 10);
+    const day = parseInt(isoDateOnly[3], 10);
+    const d = new Date(year, month - 1, day);
+    if (
+      !isNaN(d.getTime()) &&
+      d.getFullYear() === year &&
+      d.getMonth() === month - 1 &&
+      d.getDate() === day
+    ) {
+      return d;
+    }
+    return null;
+  }
+
+  // 3. ISO completo ou outros formatos reconhecidos
+  try {
+    const parsed = parseISO(trimmed);
+    if (!isNaN(parsed.getTime())) return parsed;
+  } catch {
+    // continua para fallback
+  }
+
+  const fallback = new Date(trimmed);
+  return isNaN(fallback.getTime()) ? null : fallback;
+}
+
+/**
+ * Formata datas em padrão brasileiro ou ISO de forma segura.
+ * Se solicitar horário (HH/mm/ss) e a string não tiver hora, retorna string vazia.
+ */
+export function formatDateFlexible(
+  dateStr: string | null | undefined,
+  formatStr: string = 'dd/MM/yyyy'
+): string {
+  if (!dateStr || typeof dateStr !== 'string') return '';
+  const trimmed = dateStr.trim();
+  if (!trimmed) return '';
+
+  const requestsTime =
+    formatStr.includes('HH') || formatStr.includes('mm') || formatStr.includes('ss');
+  if (requestsTime && !trimmed.includes(':')) {
+    return '';
+  }
+
+  const parsed = parseFlexibleDate(trimmed);
+  if (!parsed) {
+    return requestsTime ? '' : trimmed;
+  }
+
+  try {
+    return format(parsed, formatStr);
+  } catch {
+    return requestsTime ? '' : trimmed;
+  }
+}
+
+/**
+ * Retorna SEMPRE uma única data formatada (dd/MM/yyyy) representando o atendimento/autenticação
+ * da equipe técnica no relatório PMOC (nunca concatena múltiplas datas/horários).
+ */
+export function getSingleRecordAuthDate(
+  record:
+    | {
+        completionDate?: string;
+        executionDate?: string;
+        clientSignatureDate?: string;
+        checklist?: Array<{ checked?: boolean; skipped?: boolean; checkedAt?: string }>;
+        month?: string;
+      }
+    | null
+    | undefined,
+  fallback: string = ''
+): string {
+  if (!record) return fallback;
+
+  // 1. Prioriza a data mais recente dos itens atendidos (ou marcados) do checklist
+  let latestChecklistDate: Date | null = null;
+  let latestAnyChecklistDate: Date | null = null;
+
+  if (Array.isArray(record.checklist)) {
+    for (const item of record.checklist) {
+      if (!item || !item.checkedAt) continue;
+      const d = parseFlexibleDate(item.checkedAt);
+      if (!d) continue;
+
+      if (!latestAnyChecklistDate || d.getTime() > latestAnyChecklistDate.getTime()) {
+        latestAnyChecklistDate = d;
+      }
+      if (item.checked && !item.skipped) {
+        if (!latestChecklistDate || d.getTime() > latestChecklistDate.getTime()) {
+          latestChecklistDate = d;
+        }
+      }
+    }
+  }
+
+  const chosenFromChecklist = latestChecklistDate || latestAnyChecklistDate;
+  if (chosenFromChecklist) {
+    return format(chosenFromChecklist, 'dd/MM/yyyy');
+  }
+
+  // 2. Fallbacks em ordem de prioridade: completionDate -> executionDate -> clientSignatureDate
+  const candidates = [record.completionDate, record.executionDate, record.clientSignatureDate];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const d = parseFlexibleDate(candidate);
+    if (d) return format(d, 'dd/MM/yyyy');
+  }
+
+  return fallback;
+}
+
 
 

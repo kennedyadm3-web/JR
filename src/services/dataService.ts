@@ -2,9 +2,9 @@ import {
   collection, 
   getDocs as firestoreGetDocs, 
   getDoc as firestoreGetDoc, 
-  addDoc, 
-  updateDoc, 
-  deleteDoc, 
+  addDoc as firestoreAddDoc, 
+  updateDoc as firestoreUpdateDoc, 
+  deleteDoc as firestoreDeleteDoc, 
   deleteField,
   doc, 
   query, 
@@ -12,16 +12,24 @@ import {
   orderBy, 
   limit,
   startAfter,
-  setDoc, 
+  setDoc as firestoreSetDoc, 
   Timestamp, 
   serverTimestamp, 
-  writeBatch,
+  writeBatch as firestoreWriteBatch,
   getDocsFromCache,
   getDocsFromServer,
   getDocFromCache,
-  getCountFromServer,
-  onSnapshot
+  getDocFromServer,
+  getCountFromServer as firestoreGetCountFromServer,
+  onSnapshot as firestoreOnSnapshot
 } from 'firebase/firestore';
+import {
+  usageTelemetry,
+  extractCollectionFromRef,
+  estimatePayloadBytes,
+  estimateSnapshotBytes,
+  mapCacheKeyToCollection,
+} from './usageTelemetry';
 
 // Wrappers resilientes para funcionamento offline sem internet e proteção contra carregamento infinito
 const fetchWithTimeout = <T>(promise: Promise<T>, ms: number = 25000, errorMsg = 'Timeout'): Promise<T> => {
@@ -58,7 +66,34 @@ const isRetryableFirestoreError = (error: any): boolean => {
   );
 };
 
+const trackSnapshotRead = (
+  refOrQuery: any,
+  snapshot: any,
+  operation: 'read_query' | 'read_doc',
+  latencyMs: number,
+  forcedCache = false
+) => {
+  try {
+    const colName = extractCollectionFromRef(refOrQuery);
+    const est = estimateSnapshotBytes(snapshot);
+    const fromCache = forcedCache || Boolean(snapshot?.metadata?.fromCache);
+    usageTelemetry.recordRead({
+      collection: colName,
+      operation,
+      docsCount: est.docsCount,
+      billedReads: fromCache ? 0 : Math.max(1, est.docsCount),
+      docBytes: est.docBytes,
+      imageBytes: est.imageBytes,
+      latencyMs,
+      fromCache,
+    });
+  } catch {}
+};
+
 const getDocs = async (q: any, timeoutMs: number = 25000, preferServer: boolean = false): Promise<any> => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const getElapsed = () => Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+
   const attemptFetch = async (ms: number) =>
     fetchWithTimeout(
       preferServer ? getDocsFromServer(q) : firestoreGetDocs(q),
@@ -68,16 +103,22 @@ const getDocs = async (q: any, timeoutMs: number = 25000, preferServer: boolean 
 
   try {
     if (isClientOffline()) {
-      return await getDocsFromCache(q);
+      const snap = await getDocsFromCache(q);
+      trackSnapshotRead(q, snap, 'read_query', getElapsed(), true);
+      return snap;
     }
-    return await attemptFetch(timeoutMs);
+    const snap = await attemptFetch(timeoutMs);
+    trackSnapshotRead(q, snap, 'read_query', getElapsed(), false);
+    return snap;
   } catch (firstError) {
     // Tenta 1 reconexão automática para falhas transitórias / lentidão momentânea de rede
     if (!isClientOffline() && isRetryableFirestoreError(firstError)) {
       console.warn('[Firestore] Tentativa 1 falhou/expirou em getDocs. Tentando novamente...', firstError);
       try {
         await new Promise(resolve => setTimeout(resolve, 600));
-        return await attemptFetch(Math.max(timeoutMs, 30000));
+        const retrySnap = await attemptFetch(Math.max(timeoutMs, 30000));
+        trackSnapshotRead(q, retrySnap, 'read_query', getElapsed(), false);
+        return retrySnap;
       } catch (retryError) {
         firstError = retryError;
       }
@@ -89,6 +130,7 @@ const getDocs = async (q: any, timeoutMs: number = 25000, preferServer: boolean 
       // CRÍTICO: Só usa o cache local se realmente existirem documentos em cache OU se o dispositivo estiver offline.
       // Nunca devolve snapshot vazio silenciosamente quando o usuário está online e ocorreu erro/timeout de rede!
       if (!cacheSnap.empty || isClientOffline()) {
+        trackSnapshotRead(q, cacheSnap, 'read_query', getElapsed(), true);
         return cacheSnap;
       }
       throw firstError;
@@ -102,16 +144,24 @@ const getDocs = async (q: any, timeoutMs: number = 25000, preferServer: boolean 
 };
 
 const getDoc = async (docRef: any, timeoutMs: number = 15000): Promise<any> => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const getElapsed = () => Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+
   try {
     if (isClientOffline()) {
-      return await getDocFromCache(docRef);
+      const snap = await getDocFromCache(docRef);
+      trackSnapshotRead(docRef, snap, 'read_doc', getElapsed(), true);
+      return snap;
     }
-    return await fetchWithTimeout(firestoreGetDoc(docRef), timeoutMs, 'Firestore getDoc timeout');
+    const snap = await fetchWithTimeout(firestoreGetDoc(docRef), timeoutMs, 'Firestore getDoc timeout');
+    trackSnapshotRead(docRef, snap, 'read_doc', getElapsed(), false);
+    return snap;
   } catch (error) {
     console.warn('[Offline Mode/Timeout] Falha ao obter documento do servidor. Verificando cache local...', error);
     try {
       const cacheSnap = await getDocFromCache(docRef);
       if (cacheSnap.exists() || isClientOffline()) {
+        trackSnapshotRead(docRef, cacheSnap, 'read_doc', getElapsed(), true);
         return cacheSnap;
       }
       throw error;
@@ -123,12 +173,255 @@ const getDoc = async (docRef: any, timeoutMs: number = 15000): Promise<any> => {
     }
   }
 };
+
+const addDoc = async (ref: any, data: any) => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const res = await firestoreAddDoc(ref, data);
+  try {
+    const latencyMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+    const est = estimatePayloadBytes(data);
+    usageTelemetry.recordWrite({
+      collection: extractCollectionFromRef(ref),
+      operation: 'write_add',
+      docsCount: 1,
+      docBytes: est.docBytes,
+      imageBytes: est.imageBytes,
+      latencyMs,
+    });
+  } catch {}
+  return res;
+};
+
+const setDoc = async (ref: any, data: any, options?: any) => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const res = options !== undefined ? await firestoreSetDoc(ref, data, options) : await firestoreSetDoc(ref, data);
+  try {
+    const latencyMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+    const est = estimatePayloadBytes(data);
+    usageTelemetry.recordWrite({
+      collection: extractCollectionFromRef(ref),
+      operation: 'write_set',
+      docsCount: 1,
+      docBytes: est.docBytes,
+      imageBytes: est.imageBytes,
+      latencyMs,
+    });
+  } catch {}
+  return res;
+};
+
+const updateDoc = async (ref: any, ...args: any[]) => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const res = await (firestoreUpdateDoc as any)(ref, ...args);
+  try {
+    const latencyMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+    const est = estimatePayloadBytes(args.length === 1 ? args[0] : args);
+    usageTelemetry.recordWrite({
+      collection: extractCollectionFromRef(ref),
+      operation: 'write_update',
+      docsCount: 1,
+      docBytes: est.docBytes,
+      imageBytes: est.imageBytes,
+      latencyMs,
+    });
+  } catch {}
+  return res;
+};
+
+const deleteDoc = async (ref: any) => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const res = await firestoreDeleteDoc(ref);
+  try {
+    const latencyMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+    usageTelemetry.recordDelete({
+      collection: extractCollectionFromRef(ref),
+      docsCount: 1,
+      latencyMs,
+    });
+  } catch {}
+  return res;
+};
+
+const writeBatch = (database: any) => {
+  const batch = firestoreWriteBatch(database);
+  const ops: { type: 'write' | 'delete'; collection: string; docBytes: number; imageBytes: number }[] = [];
+
+  const wrapped: any = {
+    set(ref: any, data: any, options?: any) {
+      try {
+        const est = estimatePayloadBytes(data);
+        ops.push({ type: 'write', collection: extractCollectionFromRef(ref), docBytes: est.docBytes, imageBytes: est.imageBytes });
+      } catch {}
+      return options !== undefined ? batch.set(ref, data, options) : batch.set(ref, data);
+    },
+    update(ref: any, ...args: any[]) {
+      try {
+        const est = estimatePayloadBytes(args.length === 1 ? args[0] : args);
+        ops.push({ type: 'write', collection: extractCollectionFromRef(ref), docBytes: est.docBytes, imageBytes: est.imageBytes });
+      } catch {}
+      return (batch.update as any)(ref, ...args);
+    },
+    delete(ref: any) {
+      try {
+        ops.push({ type: 'delete', collection: extractCollectionFromRef(ref), docBytes: 0, imageBytes: 0 });
+      } catch {}
+      return batch.delete(ref);
+    },
+    async commit() {
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const res = await batch.commit();
+      try {
+        const latencyMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+        const grouped: Record<string, { writes: number; deletes: number; docBytes: number; imageBytes: number }> = {};
+        for (const op of ops) {
+          if (!grouped[op.collection]) {
+            grouped[op.collection] = { writes: 0, deletes: 0, docBytes: 0, imageBytes: 0 };
+          }
+          if (op.type === 'write') {
+            grouped[op.collection].writes += 1;
+            grouped[op.collection].docBytes += op.docBytes;
+            grouped[op.collection].imageBytes += op.imageBytes;
+          } else {
+            grouped[op.collection].deletes += 1;
+          }
+        }
+        for (const [col, stats] of Object.entries(grouped)) {
+          if (stats.writes > 0) {
+            usageTelemetry.recordWrite({
+              collection: col,
+              operation: 'write_batch',
+              docsCount: stats.writes,
+              docBytes: stats.docBytes,
+              imageBytes: stats.imageBytes,
+              latencyMs,
+            });
+          }
+          if (stats.deletes > 0) {
+            usageTelemetry.recordDelete({
+              collection: col,
+              docsCount: stats.deletes,
+              latencyMs,
+            });
+          }
+        }
+      } catch {}
+      return res;
+    },
+  };
+  return wrapped;
+};
+
+const getCountFromServer = async (q: any) => {
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const res = await firestoreGetCountFromServer(q);
+  try {
+    const latencyMs = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt));
+    const countVal = Number(res?.data?.()?.count || 0);
+    // Regra oficial do Firestore para agregação count(): 1 leitura a cada 1.000 índices lidos (mínimo 1)
+    const billedReads = Math.max(1, Math.ceil(countVal / 1000));
+    usageTelemetry.recordRead({
+      collection: extractCollectionFromRef(q),
+      operation: 'read_count',
+      docsCount: countVal,
+      billedReads,
+      docBytes: 64,
+      imageBytes: 0,
+      latencyMs,
+      fromCache: false,
+      detail: `Contagem agregada (${countVal} docs)`,
+    });
+  } catch {}
+  return res;
+};
+
+const onSnapshot: typeof firestoreOnSnapshot = ((refOrQuery: any, ...args: any[]) => {
+  const colName = extractCollectionFromRef(refOrQuery);
+  let hasReceivedServerSnapshot = false;
+
+  const wrapNext = (nextFn: (snap: any) => void) => (snapshot: any) => {
+    try {
+      const fromCache = Boolean(snapshot?.metadata?.fromCache);
+      if (Array.isArray(snapshot?.docs)) {
+        if (fromCache) {
+          usageTelemetry.recordRead({
+            collection: colName,
+            operation: 'listener',
+            docsCount: snapshot.docs.length,
+            billedReads: 0,
+            docBytes: 0,
+            imageBytes: 0,
+            fromCache: true,
+            detail: 'Listener (cache local)',
+          });
+        } else if (!hasReceivedServerSnapshot) {
+          hasReceivedServerSnapshot = true;
+          const est = estimateSnapshotBytes(snapshot);
+          usageTelemetry.recordRead({
+            collection: colName,
+            operation: 'listener',
+            docsCount: est.docsCount,
+            billedReads: Math.max(1, est.docsCount),
+            docBytes: est.docBytes,
+            imageBytes: est.imageBytes,
+            fromCache: false,
+            detail: 'Listener (carga inicial)',
+          });
+        } else {
+          const changes = typeof snapshot.docChanges === 'function' ? snapshot.docChanges() : [];
+          const activeChanges = changes.filter((c: any) => c.type !== 'removed');
+          if (activeChanges.length > 0) {
+            let docBytes = 0;
+            let imageBytes = 0;
+            for (const ch of activeChanges) {
+              const est = estimatePayloadBytes(ch.doc?.data ? ch.doc.data() : {});
+              docBytes += est.docBytes + 48;
+              imageBytes += est.imageBytes;
+            }
+            usageTelemetry.recordRead({
+              collection: colName,
+              operation: 'listener',
+              docsCount: activeChanges.length,
+              billedReads: activeChanges.length,
+              docBytes,
+              imageBytes,
+              fromCache: false,
+              detail: 'Listener (atualização em tempo real)',
+            });
+          }
+        }
+      } else if (typeof snapshot?.exists === 'function') {
+        const est = estimateSnapshotBytes(snapshot);
+        usageTelemetry.recordRead({
+          collection: colName,
+          operation: 'listener',
+          docsCount: est.docsCount,
+          billedReads: fromCache ? 0 : 1,
+          docBytes: est.docBytes,
+          imageBytes: est.imageBytes,
+          fromCache,
+          detail: 'Listener de documento',
+        });
+      }
+    } catch {}
+    nextFn(snapshot);
+  };
+
+  if (typeof args[0] === 'function') {
+    args[0] = wrapNext(args[0]);
+  } else if (args[0] && typeof args[0] === 'object' && typeof args[1] === 'function') {
+    args[1] = wrapNext(args[1]);
+  } else if (args[0] && typeof args[0] === 'object' && typeof args[0].next === 'function') {
+    args[0] = { ...args[0], next: wrapNext(args[0].next) };
+  }
+
+  return (firestoreOnSnapshot as any)(refOrQuery, ...args);
+}) as any;
 import { db, auth } from '../lib/firebase';
 import { handleFirestoreError } from '../lib/firestore-utils';
-import { Client, Address, MaintenanceRecord, MaintenanceStatus, OperationType, Technician, ServiceCall, ServiceCallStatus, ServiceCallPriority, RouteConfiguration, RouteType, Adjustment, UserProfile, NotificationItem, Task, TaskStatus, TaskPriority, MuralPost, Inspection, TravelCard, ContractPerformance, Equipment, DeviceSettings, UserRole, JettingControl, RouteMonthlyPlanning, ServiceOrder, ServiceOrderItem, ServiceOrderSettings, ServiceCompanyConfig, ServiceCatalogItem, ClientPriceOverride, RouteExpense, RouteExpenseStatus, isOSRecord } from '../types';
+import { Client, Address, MaintenanceRecord, MaintenanceStatus, OperationType, Technician, ServiceCall, ServiceCallStatus, ServiceCallPriority, PublicCallsShareBoard, PublicServiceCallItem, RouteConfiguration, RouteType, Adjustment, UserProfile, NotificationItem, Task, TaskStatus, TaskPriority, MuralPost, Inspection, TravelCard, ContractPerformance, Equipment, DeviceSettings, UserRole, JettingControl, RouteMonthlyPlanning, ServiceOrder, ServiceOrderItem, ServiceOrderSettings, ServiceCompanyConfig, ServiceCatalogItem, ClientPriceOverride, RouteExpense, RouteExpenseStatus, TechnicalReport, TechnicalReportPhoto, isOSRecord } from '../types';
 import { historyService } from './historyService';
 import { format } from 'date-fns';
-import { sortOrdersByCreationDateDesc } from '../lib/utils';
+import { sortOrdersByCreationDateDesc, getCanonicalRouteName, normalizeRouteKey } from '../lib/utils';
 
 const COLLECTIONS = {
   CLIENTS: 'clients',
@@ -137,6 +430,7 @@ const COLLECTIONS = {
   TECHNICIANS: 'technicians',
   HISTORY: 'editHistory',
   SERVICE_CALLS: 'serviceCalls',
+  PUBLIC_CALLS_SHARES: 'publicCallsShares',
   ROUTE_CONFIGS: 'routeConfigurations',
   ADJUSTMENTS: 'adjustments',
   USERS: 'users',
@@ -152,7 +446,177 @@ const COLLECTIONS = {
   SERVICE_ORDERS: 'serviceOrders',
   SERVICE_CATALOG: 'serviceCatalog',
   ROUTE_EXPENSES: 'routeExpenses',
-  TECHNICIAN_CONNECTIONS: 'technicianConnections'
+  TECHNICIAN_CONNECTIONS: 'technicianConnections',
+  TECHNICAL_REPORTS: 'technicalReports'
+};
+
+const generateSecureShareToken = (length: number = 36): string => {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let token = '';
+  for (let i = 0; i < length; i++) {
+    token += alphabet[bytes[i] % alphabet.length];
+  }
+  return token;
+};
+
+const toIsoTimestamp = (raw: any): string => {
+  if (!raw) return '';
+  try {
+    let d: Date | null = null;
+    if (typeof raw?.toDate === 'function') d = raw.toDate();
+    else if (typeof raw?.seconds === 'number') d = new Date(raw.seconds * 1000);
+    else if (typeof raw?._seconds === 'number') d = new Date(raw._seconds * 1000);
+    else if (raw instanceof Date) d = raw;
+    else if (typeof raw === 'number' || typeof raw === 'string') {
+      const parsed = new Date(raw);
+      if (!Number.isNaN(parsed.getTime())) d = parsed;
+    }
+    if (!d || Number.isNaN(d.getTime())) return '';
+    return d.toISOString();
+  } catch {
+    return '';
+  }
+};
+
+const truncateSafe = (val: unknown, maxLen: number): string => {
+  const str = String(val ?? '').trim();
+  if (str.length <= maxLen) return str;
+  return str.slice(0, Math.max(0, maxLen - 1)).trimEnd() + '…';
+};
+
+const buildPublicCallsShareDocument = (
+  calls: ServiceCall[],
+  addresses: Address[],
+  clients: Client[],
+  routeConfigs: RouteConfiguration[],
+  options: { enabled: boolean; title?: string; updatedByName?: string }
+) => {
+  const addressMap = new Map(addresses.map(a => [a.id, a]));
+  const clientMap = new Map(clients.map(c => [c.id, c]));
+
+  const resolveRouteInfo = (address?: Address) => {
+    if (!address?.route) {
+      return { routeName: 'Sem Rota', routeNumber: 'Sem Rota' };
+    }
+    const normalized = normalizeRouteKey(address.route);
+    const matchedConfig = routeConfigs.find(
+      rc =>
+        rc.id === address.route ||
+        rc.routeName === address.route ||
+        normalizeRouteKey(rc.routeName || rc.id) === normalized
+    );
+    const canonicalRoute = (getCanonicalRouteName(address.route, routeConfigs) || address.route).trim() || 'Sem Rota';
+    let routeNumber = matchedConfig?.routeNumber?.trim() || '';
+    if (!routeNumber) {
+      const match = canonicalRoute.match(/^(\d+)\s*[-–]/) || canonicalRoute.match(/^ROTA\s*(\d+)/i);
+      routeNumber = match?.[1] || canonicalRoute;
+    }
+    return {
+      routeName: truncateSafe(canonicalRoute, 140),
+      routeNumber: truncateSafe(routeNumber, 48)
+    };
+  };
+
+  let openCount = 0;
+  let inProgressCount = 0;
+  let resolvedCount = 0;
+  let cancelledCount = 0;
+  let highPriorityCount = 0;
+  let workshopCount = 0;
+
+  const normalizedCalls = [...calls].sort((a, b) => {
+    const isActive = (st?: string) => st === ServiceCallStatus.OPEN || st === ServiceCallStatus.IN_PROGRESS;
+    const activeDiff = Number(isActive(b.status)) - Number(isActive(a.status));
+    if (calls.length > 500 && activeDiff !== 0) return activeDiff;
+    const tA = Date.parse(toIsoTimestamp(a.createdAt)) || 0;
+    const tB = Date.parse(toIsoTimestamp(b.createdAt)) || 0;
+    return tB - tA;
+  });
+
+  for (const c of normalizedCalls) {
+    if (c.status === ServiceCallStatus.RESOLVED) resolvedCount++;
+    else if (c.status === ServiceCallStatus.IN_PROGRESS) inProgressCount++;
+    else if (c.status === ServiceCallStatus.CANCELLED) cancelledCount++;
+    else openCount++;
+
+    const isOpenOrActive = c.status !== ServiceCallStatus.RESOLVED && c.status !== ServiceCallStatus.CANCELLED;
+    if (isOpenOrActive && c.priority === ServiceCallPriority.HIGH) highPriorityCount++;
+    if (isOpenOrActive && c.isWorkshop) workshopCount++;
+  }
+
+  const items: PublicServiceCallItem[] = normalizedCalls.slice(0, 500).map(call => {
+    const addr = addressMap.get(call.addressId);
+    const clientName = truncateSafe(call.clientName || clientMap.get(call.clientId)?.name || 'Cliente não informado', 140);
+    const fallbackAddr = addr
+      ? [
+          addr.street,
+          addr.number ? `Nº ${addr.number}` : '',
+          addr.complement || '',
+          addr.neighborhood || '',
+          addr.city || ''
+        ]
+          .filter(Boolean)
+          .join(' - ')
+      : '';
+    const addressLabel = truncateSafe(call.addressLabel || fallbackAddr || 'Endereço não informado', 220);
+    const { routeName, routeNumber } = resolveRouteInfo(addr);
+    const comments = Array.isArray(call.comments) ? call.comments : [];
+    const recentUpdates = comments.slice(-5).map(cm => ({
+      authorName: truncateSafe(cm.authorName || 'Equipe', 80),
+      content: truncateSafe(cm.content || '', 400),
+      createdAtIso: toIsoTimestamp(cm.createdAt)
+    })).filter(u => Boolean(u.content));
+
+    const item: PublicServiceCallItem = {
+      id: truncateSafe(call.id, 128),
+      clientName,
+      addressLabel,
+      routeName,
+      routeNumber,
+      description: truncateSafe(call.description || '', 1200),
+      status: call.status || ServiceCallStatus.OPEN,
+      priority: call.priority || ServiceCallPriority.MEDIUM,
+      createdAtIso: toIsoTimestamp(call.createdAt),
+      commentsCount: comments.length
+    };
+    if (call.isWorkshop) item.isWorkshop = true;
+    if (call.linkedOsNumber) item.linkedOsNumber = truncateSafe(call.linkedOsNumber, 48);
+    if (call.forecastDate) item.forecastDate = truncateSafe(call.forecastDate, 32);
+    const resolvedIso = toIsoTimestamp(call.resolvedAt);
+    if (resolvedIso) item.resolvedAtIso = resolvedIso;
+    if (call.resolutionNotes?.trim()) item.resolutionNotes = truncateSafe(call.resolutionNotes, 1200);
+    if (recentUpdates.length > 0) item.recentUpdates = recentUpdates;
+    return item;
+  });
+
+  const payload: Record<string, any> = {
+    enabled: Boolean(options.enabled),
+    title: truncateSafe(options.title || 'Painel de Chamados - Le Frio', 160),
+    updatedAt: serverTimestamp(),
+    updatedAtIso: new Date().toISOString(),
+    totalCalls: calls.length,
+    openCount,
+    inProgressCount,
+    resolvedCount,
+    cancelledCount,
+    highPriorityCount,
+    workshopCount,
+    items
+  };
+
+  if (options.updatedByName?.trim()) {
+    payload.updatedByName = truncateSafe(options.updatedByName, 120);
+  }
+
+  return payload;
 };
 
 const clean = (obj: any): any => {
@@ -287,6 +751,12 @@ export const deduplicateRecordsList = (records: MaintenanceRecord[]): { deduplic
       if (normR.adminApproved) existing.adminApproved = normR.adminApproved;
       if (normR.approvedAt) existing.approvedAt = normR.approvedAt;
       if (normR.approvedBy) existing.approvedBy = normR.approvedBy;
+      if (normR.isPriority !== undefined && (existing.isPriority === undefined || isCanonical)) {
+        existing.isPriority = normR.isPriority;
+      }
+      if (normR.prioritySyncedAt && (!existing.prioritySyncedAt || isCanonical)) {
+        existing.prioritySyncedAt = normR.prioritySyncedAt;
+      }
 
       // Technicians: prefer filled value or canonical value
       if (normR.technician1) {
@@ -447,6 +917,11 @@ const getCachedData = async (key: string, fetchFn: () => Promise<any>, customTtl
   // 1. Checa memória RAM primeiro
   const cached = memoryCache[key];
   if (cached && (now - cached.timestamp < ttl)) {
+    usageTelemetry.recordCacheHit(
+      mapCacheKeyToCollection(key),
+      Array.isArray(cached.data) ? cached.data.length : 1,
+      `RAM (${key})`
+    );
     return cached.data;
   }
 
@@ -466,6 +941,11 @@ const getCachedData = async (key: string, fetchFn: () => Promise<any>, customTtl
         const parsed = JSON.parse(stored);
         if (parsed && parsed.timestamp && (now - parsed.timestamp < ttl)) {
           memoryCache[key] = parsed;
+          usageTelemetry.recordCacheHit(
+            mapCacheKeyToCollection(key),
+            Array.isArray(parsed.data) ? parsed.data.length : 1,
+            `SessionStorage (${key})`
+          );
           return parsed.data;
         }
       }
@@ -564,14 +1044,66 @@ export function isStaffName(name: string | undefined | null): boolean {
 // ela deve ser imediatamente tratada com status 'aberta' (Em aberto), preservando techFinalized: true.
 function normalizeServiceOrderStatus(order: ServiceOrder): ServiceOrder {
   if (!order) return order;
-  let normalized = { ...order };
+  const normalized: ServiceOrder = { ...order };
+
+  // Normaliza status de forma defensiva (suporta variações legadas / maiúsculas / espaços / ausência de status)
+  const rawStatus = String(normalized.status || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\s-]+/g, '_');
+
+  if (!rawStatus || rawStatus === 'aberta' || rawStatus === 'aberto' || rawStatus === 'em_aberto') {
+    normalized.status = 'aberta';
+  } else if (rawStatus === 'em_andamento' || rawStatus === 'andamento') {
+    normalized.status = 'em_andamento';
+  } else if (rawStatus === 'pre_finalizada' || rawStatus === 'prefinalizada') {
+    normalized.status = 'pre_finalizada';
+  } else if (rawStatus === 'finalizada' || rawStatus === 'finalizado' || rawStatus === 'concluida' || rawStatus === 'concluido') {
+    normalized.status = 'finalizada';
+  } else if (rawStatus === 'cancelada' || rawStatus === 'cancelado') {
+    normalized.status = 'cancelada';
+  } else {
+    normalized.status = 'aberta';
+  }
 
   if (!normalized.adminFinalized && normalized.status === 'finalizada') {
-    normalized = {
-      ...normalized,
-      status: 'aberta',
-      techFinalized: true
-    };
+    normalized.status = 'aberta';
+    normalized.techFinalized = true;
+  }
+
+  // Garante integridade de arrays e valores numéricos para evitar crashes (tela branca) ao renderizar O.S. legadas ou do app mobile
+  const safeServices = Array.isArray(normalized.services)
+    ? normalized.services.map((s: any) => ({
+        ...s,
+        quantity: Number(s?.quantity) || 0,
+        unitValue: Number(s?.unitValue) || 0,
+        discountPercent: Number(s?.discountPercent) || 0,
+        totalValue: Number(s?.totalValue) || 0
+      }))
+    : [];
+  const safeProducts = Array.isArray(normalized.products)
+    ? normalized.products.map((p: any) => ({
+        ...p,
+        quantity: Number(p?.quantity) || 0,
+        unitValue: Number(p?.unitValue) || 0,
+        discountPercent: Number(p?.discountPercent) || 0,
+        totalValue: Number(p?.totalValue) || 0
+      }))
+    : [];
+  normalized.services = safeServices;
+  normalized.products = safeProducts;
+
+  const parsedTotal = typeof normalized.totalValue === 'number'
+    ? normalized.totalValue
+    : Number(String(normalized.totalValue ?? '').replace(',', '.'));
+  if (Number.isFinite(parsedTotal)) {
+    normalized.totalValue = parsedTotal;
+  } else {
+    const computedServices = safeServices.reduce((sum, item) => sum + (Number(item.totalValue) || 0), 0);
+    const computedProducts = safeProducts.reduce((sum, item) => sum + (Number(item.totalValue) || 0), 0);
+    normalized.totalValue = Number((computedServices + computedProducts).toFixed(2)) || 0;
   }
 
   // Garantia de integridade do técnico titular (technicianId):
@@ -580,7 +1112,7 @@ function normalizeServiceOrderStatus(order: ServiceOrder): ServiceOrder {
     if (normalized.openedBy && !isStaffName(normalized.openedBy)) {
       normalized.technicianId = normalized.openedBy;
     } else if (normalized.authenticatedTeam) {
-      const match = normalized.authenticatedTeam.match(/Técnico:\s*([^/]+)/i);
+      const match = String(normalized.authenticatedTeam).match(/Técnico:\s*([^/]+)/i);
       if (match && match[1] && !isStaffName(match[1])) {
         normalized.technicianId = match[1].trim();
       }
@@ -1407,6 +1939,80 @@ export const dataService = {
     }
   },
 
+  // Consulta leve sob demanda para a visão Macro Trimestral:
+  // Busca registros apenas dos endereços de uma rota específica (chunks de 30 no 'in') e filtra pelos meses desejados
+  async getRecordsForAddressesInMonths(
+    addressIds: string[],
+    months: string[],
+    options?: { forceRefresh?: boolean }
+  ): Promise<MaintenanceRecord[]> {
+    const uniqueAddressIds = Array.from(
+      new Set(addressIds.map(id => String(id || '').trim()).filter(Boolean))
+    ).sort();
+    const uniqueMonths = Array.from(
+      new Set(months.map(m => String(m || '').trim()).filter(Boolean))
+    ).sort();
+
+    if (uniqueAddressIds.length === 0 || uniqueMonths.length === 0) {
+      return [];
+    }
+
+    const monthsSet = new Set(uniqueMonths);
+    const forceRefresh = options?.forceRefresh ?? false;
+    const cacheKey = `records_macro_${uniqueMonths.join('_')}_${uniqueAddressIds.length}_${uniqueAddressIds[0]}_${uniqueAddressIds[uniqueAddressIds.length - 1]}`;
+    if (forceRefresh) {
+      clearCache(cacheKey);
+    }
+
+    return getCachedData(
+      cacheKey,
+      async () => {
+        try {
+          const chunks: string[][] = [];
+          for (let i = 0; i < uniqueAddressIds.length; i += 30) {
+            chunks.push(uniqueAddressIds.slice(i, i + 30));
+          }
+
+          const settled = await Promise.allSettled(
+            chunks.map(chunk =>
+              getDocs(
+                query(collection(db, COLLECTIONS.RECORDS), where('addressId', 'in', chunk)),
+                25000,
+                forceRefresh
+              )
+            )
+          );
+
+          const rawList: MaintenanceRecord[] = [];
+          for (const res of settled) {
+            if (res.status !== 'fulfilled' || !res.value?.docs) continue;
+            for (const docSnap of res.value.docs) {
+              const data = docSnap.data() as any;
+              if (!data || !monthsSet.has(data.month)) continue;
+              const rec = {
+                id: docSnap.id,
+                ...data,
+                checklist: Array.isArray(data.checklist)
+                  ? data.checklist.map((item: any) => ({ ...item, photos: [] }))
+                  : undefined
+              } as MaintenanceRecord;
+              if (!isOSRecord(rec)) {
+                rawList.push(rec);
+              }
+            }
+          }
+
+          const { deduplicated } = deduplicateRecordsList(rawList);
+          return deduplicated;
+        } catch (e) {
+          handleFirestoreError(e, OperationType.LIST, COLLECTIONS.RECORDS);
+          return [];
+        }
+      },
+      2 * 60 * 1000
+    );
+  },
+
   async getRecords(month: string, options?: { lightweight?: boolean; forceServer?: boolean }): Promise<MaintenanceRecord[]> {
     const isLight = options?.lightweight ?? false;
     const forceServer = options?.forceServer ?? false;
@@ -1440,20 +2046,114 @@ export const dataService = {
     });
   },
 
-  // Consulta ultra-leve para obter apenas os IDs de endereços pendentes de um mês anterior (sem baixar fotos nem travar a tela)
-  async getIncompleteAddressIds(month: string): Promise<Set<string>> {
+  // Consulta leve para obter IDs de endereços que NÃO tiveram manutenção concluída em um mês de referência
+  // (inclui tanto registros pendentes/parciais/pré-concluídos quanto endereços sem nenhum registro naquele mês)
+  async getIncompleteAddressIds(month: string, activeAddresses?: Address[]): Promise<Set<string>> {
     try {
-      const records = await dataService.getRecords(month, { lightweight: true });
+      const [records, addresses] = await Promise.all([
+        dataService.getRecords(month, { lightweight: true }),
+        activeAddresses ? Promise.resolve(activeAddresses) : dataService.getAddresses()
+      ]);
+
+      const completedIds = new Set<string>();
       const missing = new Set<string>();
+
       records.forEach(r => {
-        if (r.status !== MaintenanceStatus.COMPLETED && r.addressId) {
+        if (!r.addressId) return;
+        if (r.status === MaintenanceStatus.COMPLETED) {
+          completedIds.add(r.addressId);
+        } else {
           missing.add(r.addressId);
         }
       });
+
+      addresses.forEach(addr => {
+        if (!addr?.id) return;
+        if (addr.status === 'inactive' || addr.active === false || addr.isInactive === true) return;
+        if (!completedIds.has(addr.id)) {
+          missing.add(addr.id);
+        }
+      });
+
       return missing;
     } catch (e) {
       console.warn('Erro ao carregar endereços pendentes do mês anterior:', e);
       return new Set<string>();
+    }
+  },
+
+  // Sincronização MANUAL das prioridades (bolinha vermelha) de um mês com base no mês anterior.
+  // Regra: todo endereço agendado no mês atual que NÃO teve manutenção CONCLUÍDA no mês anterior
+  // (inclusive endereços que nunca tiveram manutenção ou não tinham registro no mês anterior)
+  // recebe isPriority = true. Grava no Firestore apenas o diff (somente registros que mudaram).
+  async syncMonthPriorities(
+    currentMonth: string,
+    prevMonth: string
+  ): Promise<{ updated: number; priorityCount: number; clearedCount: number }> {
+    try {
+      const [currentRecords, prevRecords] = await Promise.all([
+        dataService.getRecords(currentMonth, { lightweight: true, forceServer: true }),
+        dataService.getRecords(prevMonth, { lightweight: true, forceServer: true })
+      ]);
+
+      const completedPrevIds = new Set<string>();
+      prevRecords.forEach(r => {
+        if (r.addressId && r.status === MaintenanceStatus.COMPLETED) {
+          completedPrevIds.add(r.addressId);
+        }
+      });
+
+      const updates: { docId: string; isPriority: boolean }[] = [];
+      let priorityCount = 0;
+      let clearedCount = 0;
+
+      currentRecords.forEach(record => {
+        if (!record?.id || !record.addressId) return;
+        const isDummyTemp =
+          record.addressId === 'TEMPORARY' ||
+          String(record.addressId).startsWith('TEMP_ADDR_') ||
+          Boolean(record.isTemporaryRoute);
+        if (isDummyTemp) return;
+
+        const shouldBePriority = !completedPrevIds.has(record.addressId);
+        if (shouldBePriority) {
+          priorityCount++;
+        }
+
+        const currentFlag = Boolean(record.isPriority);
+        if (currentFlag !== shouldBePriority || record.isPriority === undefined) {
+          updates.push({ docId: record.id, isPriority: shouldBePriority });
+          if (!shouldBePriority && currentFlag) {
+            clearedCount++;
+          }
+        }
+      });
+
+      if (updates.length > 0) {
+        const { writeBatch, doc } = await import('firebase/firestore');
+        const syncedAt = new Date().toISOString();
+        const BATCH_SIZE = 450;
+        for (let i = 0; i < updates.length; i += BATCH_SIZE) {
+          const chunk = updates.slice(i, i + BATCH_SIZE);
+          const batchOp = writeBatch(db);
+          chunk.forEach(u => {
+            const docRef = doc(db, COLLECTIONS.RECORDS, u.docId);
+            batchOp.set(docRef, { isPriority: u.isPriority, prioritySyncedAt: syncedAt }, { merge: true });
+          });
+          await batchOp.commit();
+        }
+        clearCache(`records_light_${currentMonth}`);
+        clearCache(`records_${currentMonth}`);
+      }
+
+      return {
+        updated: updates.length,
+        priorityCount,
+        clearedCount
+      };
+    } catch (e) {
+      console.error('Erro ao sincronizar prioridades do mês:', e);
+      throw e;
     }
   },
 
@@ -2073,16 +2773,18 @@ export const dataService = {
     }
   },
 
-  // Telemetria de Conexão de Rede dos Técnicos
+  // Telemetria de Conexão de Rede + Resumo Diário de Consumo dos Técnicos (custo zero de escritas extras)
   async sendTechnicianConnectionHeartbeat(statusData: Partial<import('../types').TechnicianConnectionStatus> & { technicianId: string; technicianPin?: string }): Promise<void> {
     if (!statusData || !statusData.technicianId) return;
     try {
       const primaryId = String(statusData.technicianId).trim().toUpperCase();
+      const dailyUsage = statusData.dailyUsage || usageTelemetry.getTodayCompactSummary();
       const payload = clean({
         ...statusData,
         technicianId: primaryId,
         technicianName: statusData.technicianName || primaryId,
         lastSeenAt: statusData.lastSeenAt || new Date().toISOString(),
+        dailyUsage,
         updatedAt: serverTimestamp()
       });
 
@@ -2099,10 +2801,16 @@ export const dataService = {
     }
   },
 
-  async getTechnicianConnectionStatuses(): Promise<import('../types').TechnicianConnectionStatus[]> {
+  async getTechnicianConnectionStatuses(forceRefresh = false): Promise<import('../types').TechnicianConnectionStatus[]> {
+    const cacheKey = 'technician_connections_all';
+    if (forceRefresh) {
+      delete memoryCache[cacheKey];
+    }
     try {
-      const snapshot = await getDocs(collection(db, COLLECTIONS.TECHNICIAN_CONNECTIONS));
-      return snapshot.docs.map(doc => ({ technicianId: doc.id, ...doc.data() } as any));
+      return await getCachedData(cacheKey, async () => {
+        const snapshot = await getDocs(collection(db, COLLECTIONS.TECHNICIAN_CONNECTIONS));
+        return snapshot.docs.map(d => ({ technicianId: d.id, ...d.data() } as any));
+      }, 2 * 60 * 1000);
     } catch (e) {
       console.warn('Erro ao buscar estados de conexão dos técnicos:', e);
       return [];
@@ -2152,10 +2860,13 @@ export const dataService = {
     return pingTime;
   },
 
-  // Logistics: Generate Monthly Schedule
-  async generateMonthSchedule(month: string, prevMonth?: string) {
+  // Logistics: Generate Monthly Schedule + Manual Priority Sync
+  async generateMonthSchedule(
+    month: string,
+    prevMonth?: string
+  ): Promise<{ created: number; priorityUpdated: number; priorityCount: number }> {
     try {
-      // 1. Get all addresses and clients
+      // 1. Get all active addresses and clients
       const [addresses, clients] = await Promise.all([
         dataService.getAddresses(),
         dataService.getClients()
@@ -2164,53 +2875,75 @@ export const dataService = {
         throw new Error('Nenhum endereço cadastrado. Cadastre endereços antes de gerar o cronograma.');
       }
 
-      // 2. Get existing records for this month (avoid duplicates)
-      const existing = await dataService.getRecords(month);
+      // 2. Get existing records for this month and completed addresses from prevMonth (fresh from server)
+      const [existing, prevRecords, routeConfigs] = await Promise.all([
+        dataService.getRecords(month, { lightweight: true, forceServer: true }),
+        prevMonth ? dataService.getRecords(prevMonth, { lightweight: true, forceServer: true }) : Promise.resolve([]),
+        dataService.getRouteConfigs()
+      ]);
+
       const existingAddressIds = new Set(existing.map(r => r.addressId));
+      const completedPrevIds = new Set<string>();
+      prevRecords.forEach(r => {
+        if (r.addressId && r.status === MaintenanceStatus.COMPLETED) {
+          completedPrevIds.add(r.addressId);
+        }
+      });
 
-      // 3. (Optional) Check prevMonth for pending tasks (Carry Over logic)
-      let prioritaryIds = new Set<string>();
-      if (prevMonth) {
-        const prevRecords = await dataService.getRecords(prevMonth);
-        prevRecords.forEach(r => {
-          if (r.status !== MaintenanceStatus.COMPLETED) {
-            prioritaryIds.add(r.addressId);
-          }
-        });
-      }
-
-      // 4. Get route configs to apply fixed technicians
-      const routeConfigs = await dataService.getRouteConfigs();
-
-      const batch = [];
+      const syncedAt = new Date().toISOString();
+      const newRecordsBatch: any[] = [];
       for (const addr of addresses) {
+        if (!addr?.id || addr.status === 'inactive' || addr.active === false || addr.isInactive === true) continue;
         if (!existingAddressIds.has(addr.id)) {
           const config = routeConfigs.find(c => c.id === addr.route && (c.type === RouteType.FIXED || c.type === RouteType.TEMPORARY));
           const client = clients.find(c => c.id === addr.clientId);
-          
-          batch.push({
+          const shouldBePriority = prevMonth ? !completedPrevIds.has(addr.id) : false;
+
+          newRecordsBatch.push({
             month,
             addressId: addr.id,
-            scheduledWeek: 1, 
+            scheduledWeek: 1,
             status: MaintenanceStatus.PENDING,
             technician1: config?.technician1 || '',
             technician2: config?.technician2 || '',
             notes: addr.notes || '',
-            cycle: client?.contractCycle || 1
+            cycle: client?.contractCycle || 1,
+            isPriority: shouldBePriority,
+            prioritySyncedAt: syncedAt
           });
         }
       }
 
-      if (batch.length === 0) {
-        return 0;
+      // 3. Atualiza em diff o marcador isPriority nos registros já existentes deste mês
+      // (qualquer endereço sem manutenção CONCLUÍDA no mês anterior — inclusive nunca realizados — fica isPriority = true)
+      const priorityUpdates: { docId: string; isPriority: boolean }[] = [];
+      let priorityCount = newRecordsBatch.filter(item => item.isPriority).length;
+
+      if (prevMonth) {
+        existing.forEach(record => {
+          if (!record?.id || !record.addressId) return;
+          const isDummyTemp =
+            record.addressId === 'TEMPORARY' ||
+            String(record.addressId).startsWith('TEMP_ADDR_') ||
+            Boolean(record.isTemporaryRoute);
+          if (isDummyTemp) return;
+
+          const shouldBePriority = !completedPrevIds.has(record.addressId);
+          if (shouldBePriority) priorityCount++;
+
+          if (Boolean(record.isPriority) !== shouldBePriority || record.isPriority === undefined) {
+            priorityUpdates.push({ docId: record.id, isPriority: shouldBePriority });
+          }
+        });
       }
 
-      // PADRONIZAÇÃO UNIVERSAL:
-      // Grava em lotes (batch) com o ID determinístico ${month}_${addressId} em 100% das criações
       const { writeBatch, doc } = await import('firebase/firestore');
       const BATCH_SIZE = 450;
-      for (let i = 0; i < batch.length; i += BATCH_SIZE) {
-        const chunk = batch.slice(i, i + BATCH_SIZE);
+
+      // PADRONIZAÇÃO UNIVERSAL:
+      // Grava novos agendamentos em lotes com o ID determinístico ${month}_${addressId}
+      for (let i = 0; i < newRecordsBatch.length; i += BATCH_SIZE) {
+        const chunk = newRecordsBatch.slice(i, i + BATCH_SIZE);
         const writeBatchOp = writeBatch(db);
         chunk.forEach(item => {
           const docId = `${item.month}_${item.addressId}`;
@@ -2220,8 +2953,26 @@ export const dataService = {
         await writeBatchOp.commit();
       }
 
-      clearCache('records_');
-      return batch.length;
+      // Grava atualizações de prioridade em lotes (somente registros que mudaram)
+      for (let i = 0; i < priorityUpdates.length; i += BATCH_SIZE) {
+        const chunk = priorityUpdates.slice(i, i + BATCH_SIZE);
+        const writeBatchOp = writeBatch(db);
+        chunk.forEach(u => {
+          const docRef = doc(db, COLLECTIONS.RECORDS, u.docId);
+          writeBatchOp.set(docRef, { isPriority: u.isPriority, prioritySyncedAt: syncedAt }, { merge: true });
+        });
+        await writeBatchOp.commit();
+      }
+
+      if (newRecordsBatch.length > 0 || priorityUpdates.length > 0) {
+        clearCache('records_');
+      }
+
+      return {
+        created: newRecordsBatch.length,
+        priorityUpdated: priorityUpdates.length,
+        priorityCount
+      };
     } catch (e: any) {
       console.error('Error generating schedule:', e);
       throw e;
@@ -2240,6 +2991,12 @@ export const dataService = {
       ]);
 
       const existingAddressIds = new Set(existingRecords.map(r => r.addressId));
+      const completedFromIds = new Set(
+        sourceRecords
+          .filter(r => r.addressId && r.status === MaintenanceStatus.COMPLETED)
+          .map(r => r.addressId)
+      );
+      const prioritySyncedAt = new Date().toISOString();
       const seenSourceAddressIds = new Set<string>();
       const recordsToCreate: MaintenanceRecord[] = [];
 
@@ -2303,6 +3060,8 @@ export const dataService = {
             technician1: options.keepTechnicians ? (src.technician1 || '') : '',
             technician2: options.keepTechnicians ? (src.technician2 || '') : '',
             status: MaintenanceStatus.PENDING,
+            isPriority: !isDummyTemp && !completedFromIds.has(src.addressId),
+            prioritySyncedAt,
             // Limpando campos de execução conforme pedido
             plannedDate: null,
             returnDate: null,
@@ -2550,6 +3309,7 @@ export const dataService = {
       });
       await historyService.log(docRef.id, 'ServiceCall', 'Create', call);
       clearCache('service_calls_');
+      void this.syncActivePublicCallsShareIfExists();
       return docRef;
     } catch (e) {
       handleFirestoreError(e, OperationType.CREATE, COLLECTIONS.SERVICE_CALLS);
@@ -2604,6 +3364,7 @@ export const dataService = {
           console.warn(`[updateServiceCall] Falha ao sincronizar status OFICINA na O.S. vinculada ao chamado ${id}:`, syncErr);
         }
       }
+      void this.syncActivePublicCallsShareIfExists();
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, `${COLLECTIONS.SERVICE_CALLS}/${id}`);
     }
@@ -2632,6 +3393,7 @@ export const dataService = {
       await deleteDoc(doc(db, COLLECTIONS.SERVICE_CALLS, id));
       await historyService.log(id, 'ServiceCall', 'Delete', { message: 'Chamado removido' });
       clearCache('service_calls_');
+      void this.syncActivePublicCallsShareIfExists();
     } catch (e) {
       handleFirestoreError(e, OperationType.DELETE, `${COLLECTIONS.SERVICE_CALLS}/${id}`);
     }
@@ -2708,34 +3470,395 @@ export const dataService = {
 
       clearCache('service_calls_');
       clearCache('service_orders_');
+      void this.syncActivePublicCallsShareIfExists();
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, `${COLLECTIONS.SERVICE_CALLS}/${callId}`);
       throw e;
     }
   },
 
-  async clearOpenServiceCalls(): Promise<{ deleted: number }> {
+  // Painel Externo de Chamados para a Diretoria (Somente Leitura via Token Secreto)
+  async getActivePublicCallsShare(): Promise<PublicCallsShareBoard | null> {
     try {
-      const q = query(collection(db, COLLECTIONS.SERVICE_CALLS));
-      const snapshot = await getDocs(q);
-      let deleted = 0;
-      const deletePromises: Promise<void>[] = [];
-      for (const docSnap of snapshot.docs) {
-        const data = docSnap.data();
-        if (data.status !== 'resolved' && data.status !== ServiceCallStatus.RESOLVED) {
-          deletePromises.push(
-            deleteDoc(doc(db, COLLECTIONS.SERVICE_CALLS, docSnap.id)).then(() => {
-              deleted++;
-            })
-          );
+      const snapshot = await getDocs(collection(db, COLLECTIONS.PUBLIC_CALLS_SHARES), 25000, true);
+      if (snapshot.empty) return null;
+      const sorted = snapshot.docs
+        .map(docSnap => ({ token: docSnap.id, ...(docSnap.data() as any) } as PublicCallsShareBoard))
+        .sort((a, b) => {
+          const tA = Date.parse(a.updatedAtIso || toIsoTimestamp(a.updatedAt)) || 0;
+          const tB = Date.parse(b.updatedAtIso || toIsoTimestamp(b.updatedAt)) || 0;
+          return tB - tA;
+        });
+      return sorted[0] || null;
+    } catch (e) {
+      console.warn('[getActivePublicCallsShare] Não foi possível consultar link compartilhado:', e);
+      return null;
+    }
+  },
+
+  async createOrSyncPublicCallsShare(options?: {
+    token?: string;
+    enabled?: boolean;
+    title?: string;
+    updatedByName?: string;
+    calls?: ServiceCall[];
+    addresses?: Address[];
+    clients?: Client[];
+    routeConfigs?: RouteConfiguration[];
+  }): Promise<PublicCallsShareBoard> {
+    const existing = options?.token ? null : await this.getActivePublicCallsShare();
+    const targetToken = options?.token || existing?.token || generateSecureShareToken(36);
+    const enabled = options?.enabled !== undefined ? options.enabled : (existing?.enabled ?? true);
+
+    const fetchFreshServiceCalls = async (): Promise<ServiceCall[]> => {
+      clearCache('service_calls_');
+      const snapshot = await getDocs(collection(db, COLLECTIONS.SERVICE_CALLS), 25000, true);
+      return snapshot.docs.map((docSnap: any) => ({ id: docSnap.id, ...(docSnap.data() as any) } as ServiceCall));
+    };
+
+    const [calls, addresses, clients, routeConfigs] = await Promise.all([
+      options?.calls ? Promise.resolve(options.calls) : fetchFreshServiceCalls(),
+      options?.addresses ? Promise.resolve(options.addresses) : this.getAddresses(),
+      options?.clients ? Promise.resolve(options.clients) : this.getClients(),
+      options?.routeConfigs ? Promise.resolve(options.routeConfigs) : this.getRouteConfigs()
+    ]);
+
+    const payload = buildPublicCallsShareDocument(calls, addresses, clients, routeConfigs, {
+      enabled,
+      title: options?.title || existing?.title || 'Painel de Chamados - Le Frio',
+      updatedByName: options?.updatedByName
+    });
+
+    await setDoc(doc(db, COLLECTIONS.PUBLIC_CALLS_SHARES, targetToken), payload);
+
+    return {
+      token: targetToken,
+      ...(payload as Omit<PublicCallsShareBoard, 'token'>)
+    };
+  },
+
+  async togglePublicCallsShare(
+    token: string,
+    enabled: boolean,
+    context?: {
+      updatedByName?: string;
+      calls?: ServiceCall[];
+      addresses?: Address[];
+      clients?: Client[];
+      routeConfigs?: RouteConfiguration[];
+    }
+  ): Promise<PublicCallsShareBoard> {
+    return this.createOrSyncPublicCallsShare({
+      token,
+      enabled,
+      updatedByName: context?.updatedByName,
+      calls: context?.calls,
+      addresses: context?.addresses,
+      clients: context?.clients,
+      routeConfigs: context?.routeConfigs
+    });
+  },
+
+  async regeneratePublicCallsShare(
+    oldToken: string | null,
+    context?: {
+      updatedByName?: string;
+      calls?: ServiceCall[];
+      addresses?: Address[];
+      clients?: Client[];
+      routeConfigs?: RouteConfiguration[];
+    }
+  ): Promise<PublicCallsShareBoard> {
+    const newToken = generateSecureShareToken(36);
+    const created = await this.createOrSyncPublicCallsShare({
+      token: newToken,
+      enabled: true,
+      updatedByName: context?.updatedByName,
+      calls: context?.calls,
+      addresses: context?.addresses,
+      clients: context?.clients,
+      routeConfigs: context?.routeConfigs
+    });
+
+    if (oldToken && oldToken !== newToken) {
+      try {
+        await deleteDoc(doc(db, COLLECTIONS.PUBLIC_CALLS_SHARES, oldToken));
+      } catch (err) {
+        console.warn('[regeneratePublicCallsShare] Falha ao remover token anterior:', err);
+      }
+    }
+
+    return created;
+  },
+
+  async syncActivePublicCallsShareIfExists(context?: {
+    calls?: ServiceCall[];
+    addresses?: Address[];
+    clients?: Client[];
+    routeConfigs?: RouteConfiguration[];
+    updatedByName?: string;
+  }): Promise<boolean> {
+    try {
+      if (!auth.currentUser) return false;
+      const existing = await this.getActivePublicCallsShare();
+      if (!existing?.token) return false;
+      await this.createOrSyncPublicCallsShare({
+        token: existing.token,
+        enabled: existing.enabled,
+        title: existing.title,
+        updatedByName: context?.updatedByName || existing.updatedByName,
+        calls: context?.calls,
+        addresses: context?.addresses,
+        clients: context?.clients,
+        routeConfigs: context?.routeConfigs
+      });
+      return true;
+    } catch (err: any) {
+      const code = String(err?.code || '').toLowerCase();
+      if (code !== 'permission-denied') {
+        console.warn('[syncActivePublicCallsShareIfExists] Falha ao sincronizar painel externo:', err);
+      }
+      return false;
+    }
+  },
+
+  async getPublicCallsShareByToken(token: string, forceServer: boolean = true): Promise<PublicCallsShareBoard | null> {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken || cleanToken.length < 24 || cleanToken.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(cleanToken)) {
+      return null;
+    }
+    const docRef = doc(db, COLLECTIONS.PUBLIC_CALLS_SHARES, cleanToken);
+    let snap;
+    if (forceServer && !isClientOffline()) {
+      try {
+        snap = await fetchWithTimeout(getDocFromServer(docRef), 15000, 'Firestore getDocFromServer timeout');
+      } catch (err: any) {
+        if (String(err?.code || '').toLowerCase() === 'permission-denied') throw err;
+        snap = await firestoreGetDoc(docRef);
+      }
+    } else {
+      snap = await firestoreGetDoc(docRef);
+    }
+    if (!snap.exists()) return null;
+    const data = snap.data() as any;
+    if (!data?.enabled) return null;
+    return { token: snap.id, ...data } as PublicCallsShareBoard;
+  },
+
+  subscribePublicCallsShareByToken(
+    token: string,
+    onData: (board: PublicCallsShareBoard | null) => void,
+    onError?: (err: any) => void
+  ): () => void {
+    const cleanToken = String(token || '').trim();
+    if (!cleanToken || cleanToken.length < 24 || cleanToken.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(cleanToken)) {
+      onData(null);
+      return () => {};
+    }
+    return onSnapshot(
+      doc(db, COLLECTIONS.PUBLIC_CALLS_SHARES, cleanToken),
+      (snap) => {
+        if (!snap.exists()) {
+          onData(null);
+          return;
+        }
+        const data = snap.data() as any;
+        if (!data?.enabled) {
+          onData(null);
+          return;
+        }
+        onData({ token: snap.id, ...data } as PublicCallsShareBoard);
+      },
+      (err) => {
+        if (onError) onError(err);
+      }
+    );
+  },
+
+  // Technical Reports (Laudos Técnicos vinculados a O.S.)
+  buildTechnicalReportId(serviceOrderId: string): string {
+    const clean = String(serviceOrderId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    return `LAUDO_${clean}`.slice(0, 155);
+  },
+
+  async getTechnicalReports(clientId?: string): Promise<TechnicalReport[]> {
+    try {
+      const colRef = collection(db, COLLECTIONS.TECHNICAL_REPORTS);
+      const q = clientId ? query(colRef, where('clientId', '==', clientId)) : query(colRef);
+      const snapshot = await firestoreGetDocs(q);
+      const items = snapshot.docs.map((d) => ({ id: d.id, ...(d.data() as any) } as TechnicalReport));
+      const toTime = (val: any): number => {
+        if (!val) return 0;
+        if (typeof val === 'object' && typeof val.seconds === 'number') return val.seconds * 1000;
+        if (typeof val === 'object' && typeof val._seconds === 'number') return val._seconds * 1000;
+        if (typeof val === 'number') return val;
+        const parsed = Date.parse(String(val));
+        return Number.isNaN(parsed) ? 0 : parsed;
+      };
+      return items.sort((a, b) => {
+        const diffUpdated = toTime(b.updatedAt) - toTime(a.updatedAt);
+        if (diffUpdated !== 0) return diffUpdated;
+        const diffIssue = String(b.issueDate || '').localeCompare(String(a.issueDate || ''));
+        if (diffIssue !== 0) return diffIssue;
+        return toTime(b.createdAt) - toTime(a.createdAt);
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, COLLECTIONS.TECHNICAL_REPORTS);
+      return [];
+    }
+  },
+
+  async getTechnicalReportByOrderId(serviceOrderId: string): Promise<TechnicalReport | null> {
+    if (!serviceOrderId) return null;
+    try {
+      const reportId = this.buildTechnicalReportId(serviceOrderId);
+      const docRef = doc(db, COLLECTIONS.TECHNICAL_REPORTS, reportId);
+      const snap = await firestoreGetDoc(docRef);
+      if (snap.exists()) {
+        return { id: snap.id, ...(snap.data() as any) } as TechnicalReport;
+      }
+      return null;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, COLLECTIONS.TECHNICAL_REPORTS);
+      return null;
+    }
+  },
+
+  async saveTechnicalReport(
+    report: Omit<TechnicalReport, 'id' | 'createdAt' | 'updatedAt'> & { id?: string; createdAt?: any },
+    userName: string = 'Administrador'
+  ): Promise<TechnicalReport> {
+    const cleanOrderId = String(report.serviceOrderId || '').trim();
+    if (!cleanOrderId) {
+      throw new Error('ID da Ordem de Serviço é obrigatório para salvar o laudo.');
+    }
+    const reportId = (report.id && /^[a-zA-Z0-9_-]{1,160}$/.test(report.id))
+      ? report.id
+      : this.buildTechnicalReportId(cleanOrderId);
+
+    const clamp = (val: any, max: number): string => String(val ?? '').trim().slice(0, max);
+    const setOpt = (obj: Record<string, any>, key: string, val: any, max: number) => {
+      if (val === undefined || val === null) return;
+      const s = String(val).trim();
+      if (s.length > 0) {
+        obj[key] = s.slice(0, max);
+      }
+    };
+
+    const sanitizedPhotos: TechnicalReportPhoto[] = (Array.isArray(report.photos) ? report.photos : [])
+      .filter((p) => p && typeof p.url === 'string' && p.url.trim().length > 0)
+      .slice(0, 8)
+      .map((p) => {
+        const caption = String(p.caption || '').trim().slice(0, 200);
+        return caption ? { url: p.url.trim(), caption } : { url: p.url.trim() };
+      });
+
+    const payload: Record<string, any> = {
+      serviceOrderId: cleanOrderId.slice(0, 128),
+      osNumber: (clamp(report.osNumber, 64) || cleanOrderId.slice(0, 64)),
+      clientId: (clamp(report.clientId, 128) || 'SEM_CLIENTE'),
+      clientName: (clamp(report.clientName, 200) || 'CLIENTE NÃO INFORMADO'),
+      addressLabel: clamp(report.addressLabel, 300),
+      defectPresented: clamp(report.defectPresented, 4000),
+      inspectionPerformed: clamp(report.inspectionPerformed, 4000),
+      recommendedSolution: clamp(report.recommendedSolution, 4000),
+      issueDate: clamp(report.issueDate, 32) || format(new Date(), 'yyyy-MM-dd'),
+      photos: sanitizedPhotos,
+      technicianNames: clamp(report.technicianNames, 240),
+      coordinatorName: clamp(report.coordinatorName, 160),
+      updatedAt: serverTimestamp()
+    };
+
+    setOpt(payload, 'externalOs', report.externalOs, 64);
+    setOpt(payload, 'serviceCompany', report.serviceCompany, 64);
+    setOpt(payload, 'clientCnpj', report.clientCnpj, 40);
+    setOpt(payload, 'addressId', report.addressId, 128);
+    setOpt(payload, 'equipmentId', report.equipmentId, 128);
+    setOpt(payload, 'equipmentName', report.equipmentName, 160);
+    setOpt(payload, 'equipmentBrand', report.equipmentBrand, 120);
+    setOpt(payload, 'equipmentBtus', report.equipmentBtus, 64);
+    setOpt(payload, 'equipmentSector', report.equipmentSector, 160);
+    setOpt(payload, 'equipmentPatrimony', report.equipmentPatrimony, 80);
+    setOpt(payload, 'verdict', report.verdict, 200);
+    setOpt(payload, 'techSignature', report.techSignature, 200000);
+    setOpt(payload, 'authenticatedTeam', report.authenticatedTeam, 500);
+    setOpt(payload, 'clientRepresentative', report.clientRepresentative, 160);
+    setOpt(payload, 'clientRepresentativeMatricula', report.clientRepresentativeMatricula, 80);
+    setOpt(payload, 'clientRepresentativeRole', report.clientRepresentativeRole, 120);
+    setOpt(payload, 'clientSignature', report.clientSignature, 200000);
+    setOpt(payload, 'clientSignatureDate', report.clientSignatureDate, 64);
+    setOpt(payload, 'coordinatorRole', report.coordinatorRole, 120);
+    setOpt(payload, 'coordinatorSignature', report.coordinatorSignature, 200000);
+    setOpt(payload, 'engineerName', report.engineerName, 160);
+    setOpt(payload, 'engineerTitle', report.engineerTitle, 120);
+    setOpt(payload, 'engineerCrea', report.engineerCrea, 80);
+    setOpt(payload, 'createdByName', report.createdByName || userName, 120);
+
+    if (report.createdAt) {
+      payload.createdAt = report.createdAt;
+    } else {
+      payload.createdAt = new Date().toISOString();
+    }
+
+    const docRef = doc(db, COLLECTIONS.TECHNICAL_REPORTS, reportId);
+    try {
+      await setDoc(docRef, payload);
+
+      // Marca na O.S. vinculada que já existe laudo técnico salvo (sem alterar descrição, diagnóstico ou solução da O.S.)
+      try {
+        await updateDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, cleanOrderId), {
+          hasTechnicalReport: true,
+          technicalReportId: reportId,
+          updatedAt: serverTimestamp()
+        });
+      } catch (osFlagErr) {
+        console.warn('[TechnicalReport] Não foi possível marcar hasTechnicalReport na O.S.:', osFlagErr);
+      }
+
+      historyService.log(
+        reportId,
+        'technicalReport',
+        'update',
+        { summary: `Laudo técnico da O.S. #${payload.osNumber} (${payload.clientName}) salvo.` },
+        userName
+      ).catch(() => {});
+
+      return {
+        id: reportId,
+        ...payload,
+        updatedAt: new Date().toISOString()
+      } as TechnicalReport;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.TECHNICAL_REPORTS}/${reportId}`);
+      throw error;
+    }
+  },
+
+  async deleteTechnicalReport(reportId: string, serviceOrderId?: string, userName: string = 'Administrador'): Promise<void> {
+    if (!reportId) return;
+    try {
+      await deleteDoc(doc(db, COLLECTIONS.TECHNICAL_REPORTS, reportId));
+      if (serviceOrderId) {
+        try {
+          await updateDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, serviceOrderId), {
+            hasTechnicalReport: false,
+            technicalReportId: deleteField(),
+            updatedAt: serverTimestamp()
+          });
+        } catch (osFlagErr) {
+          console.warn('[TechnicalReport] Não foi possível remover flag hasTechnicalReport da O.S.:', osFlagErr);
         }
       }
-      await Promise.all(deletePromises);
-      clearCache('service_calls_');
-      return { deleted };
-    } catch (e) {
-      handleFirestoreError(e, OperationType.DELETE, COLLECTIONS.SERVICE_CALLS);
-      return { deleted: 0 };
+      historyService.log(
+        reportId,
+        'technicalReport',
+        'delete',
+        { summary: `Laudo técnico ${reportId} excluído.` },
+        userName
+      ).catch(() => {});
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `${COLLECTIONS.TECHNICAL_REPORTS}/${reportId}`);
+      throw error;
     }
   },
 
@@ -4213,127 +5336,125 @@ export const dataService = {
       delete memoryCache[cacheKey];
     }
 
-    return getCachedData(cacheKey, async () => {
-      const baseRef = collection(db, COLLECTIONS.SERVICE_ORDERS);
-      const baseQuery = clientId ? query(baseRef, where('clientId', '==', clientId)) : baseRef;
+    const baseRef = collection(db, COLLECTIONS.SERVICE_ORDERS);
+    const baseQuery = clientId ? query(baseRef, where('clientId', '==', clientId)) : baseRef;
 
-      // Modo offline: lê diretamente do cache persistente IndexedDB
-      if (isClientOffline()) {
-        try {
-          const cacheSnap = await getDocsFromCache(
-            limitCount && limitCount > 0 ? query(baseQuery, limit(limitCount)) : baseQuery
-          );
-          const cachedOrders = cacheSnap.docs.map(d =>
-            normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
-          );
-          return sortOrdersByCreationDateDesc(cachedOrders);
-        } catch (e) {
-          handleFirestoreError(e, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
-          return [];
-        }
+    // Modo offline: lê diretamente do cache persistente IndexedDB sem envenenar o memoryCache
+    if (isClientOffline()) {
+      try {
+        const cacheSnap = await getDocsFromCache(
+          limitCount && limitCount > 0 ? query(baseQuery, limit(limitCount)) : baseQuery
+        );
+        const cachedOrders = cacheSnap.docs.map(d =>
+          normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
+        );
+        return sortOrdersByCreationDateDesc(cachedOrders);
+      } catch (e) {
+        handleFirestoreError(e, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
+        return [];
       }
+    }
 
-      // Se um limite pequeno foi solicitado explicitamente, busca em chamada única
-      if (limitCount && limitCount > 0 && limitCount <= 50) {
-        try {
+    try {
+      return await getCachedData(cacheKey, async () => {
+        // Se um limite pequeno foi solicitado explicitamente, busca em chamada única
+        if (limitCount && limitCount > 0 && limitCount <= 50) {
           const q = query(baseQuery, limit(limitCount));
           const snapshot = await getDocs(q, 30000);
           const orders = snapshot.docs.map((d: any) =>
             normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
           );
           return sortOrdersByCreationDateDesc(orders);
-        } catch (e) {
-          handleFirestoreError(e, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
-          return [];
-        }
-      }
-
-      // Carregamento resiliente em lotes de 40 O.S. (evita estourar timeout quando há muitas fotos/anexos Base64)
-      const BATCH_SIZE = 40;
-      const MAX_BATCHES = 50; // Até 2.000 O.S. por consulta
-      const collected: ServiceOrder[] = [];
-      let lastDoc: any = null;
-
-      try {
-        for (let batchIdx = 0; batchIdx < MAX_BATCHES; batchIdx++) {
-          const remaining = limitCount && limitCount > 0 ? limitCount - collected.length : BATCH_SIZE;
-          if (remaining <= 0) break;
-          const currentBatchSize = Math.min(BATCH_SIZE, remaining);
-
-          const constraints: any[] = [];
-          if (clientId) {
-            constraints.push(where('clientId', '==', clientId));
-          }
-          if (lastDoc) {
-            constraints.push(startAfter(lastDoc));
-          }
-          constraints.push(limit(currentBatchSize));
-
-          const chunkQuery = query(baseRef, ...constraints);
-          const snap = await getDocs(chunkQuery, 25000);
-
-          if (!snap.docs || snap.docs.length === 0) {
-            break;
-          }
-
-          for (const d of snap.docs) {
-            collected.push(
-              normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
-            );
-          }
-
-          lastDoc = snap.docs[snap.docs.length - 1];
-
-          if (options?.onProgress) {
-            try {
-              options.onProgress(sortOrdersByCreationDateDesc(collected), collected.length);
-            } catch {}
-          }
-
-          if (snap.docs.length < currentBatchSize) {
-            break;
-          }
         }
 
-        return sortOrdersByCreationDateDesc(collected);
-      } catch (chunkErr: any) {
-        // Se falhar por pré-condição de cursor com filtro, tenta consulta única com timeout estendido (45s)
-        const errMsg = String(chunkErr?.message || chunkErr || '').toLowerCase();
-        if (collected.length === 0 && (errMsg.includes('failed-precondition') || errMsg.includes('index'))) {
-          try {
+        // Carregamento resiliente em lotes de 120 O.S. (rápido e seguro contra timeouts com anexos)
+        const BATCH_SIZE = 120;
+        const MAX_BATCHES = 100; // Até 12.000 O.S. por consulta (evita truncamento silencioso)
+        const collected: ServiceOrder[] = [];
+        let lastDoc: any = null;
+
+        try {
+          for (let batchIdx = 0; batchIdx < MAX_BATCHES; batchIdx++) {
+            const remaining = limitCount && limitCount > 0 ? limitCount - collected.length : BATCH_SIZE;
+            if (remaining <= 0) break;
+            const currentBatchSize = Math.min(BATCH_SIZE, remaining);
+
+            const constraints: any[] = [];
+            if (clientId) {
+              constraints.push(where('clientId', '==', clientId));
+            }
+            if (lastDoc) {
+              constraints.push(startAfter(lastDoc));
+            }
+            constraints.push(limit(currentBatchSize));
+
+            const chunkQuery = query(baseRef, ...constraints);
+            const snap = await getDocs(chunkQuery, 30000);
+
+            if (!snap.docs || snap.docs.length === 0) {
+              break;
+            }
+
+            for (const d of snap.docs) {
+              collected.push(
+                normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
+              );
+            }
+
+            lastDoc = snap.docs[snap.docs.length - 1];
+
+            if (options?.onProgress) {
+              try {
+                options.onProgress(sortOrdersByCreationDateDesc(collected), collected.length);
+              } catch {}
+            }
+
+            if (snap.docs.length < currentBatchSize) {
+              break;
+            }
+          }
+
+          return sortOrdersByCreationDateDesc(collected);
+        } catch (chunkErr: any) {
+          // Se falhar por pré-condição de cursor com filtro, tenta consulta única com timeout estendido (45s)
+          const errMsg = String(chunkErr?.message || chunkErr || '').toLowerCase();
+          if (collected.length === 0 && (errMsg.includes('failed-precondition') || errMsg.includes('index'))) {
             const fallbackQ = limitCount && limitCount > 0 ? query(baseQuery, limit(limitCount)) : baseQuery;
             const snap = await getDocs(fallbackQ, 45000);
             const orders = snap.docs.map((d: any) =>
               normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
             );
             return sortOrdersByCreationDateDesc(orders);
-          } catch (fallbackErr) {
-            handleFirestoreError(fallbackErr, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
-            return [];
           }
-        }
 
-        // Se já havia carregado parte dos lotes antes de uma falha transitória, ou se há cache local preenchido, aproveita o melhor dado disponível
-        if (collected.length > 0) {
-          console.warn(`[getServiceOrders] Falha após carregar ${collected.length} O.S.; retornando lote parcial:`, chunkErr);
-          return sortOrdersByCreationDateDesc(collected);
-        }
-
-        try {
-          const cacheSnap = await getDocsFromCache(baseQuery);
-          if (!cacheSnap.empty) {
-            console.warn('[getServiceOrders] Usando cache persistente local após falha de rede.');
-            const cachedOrders = cacheSnap.docs.map(d =>
-              normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
-            );
-            return sortOrdersByCreationDateDesc(cachedOrders);
+          // Propaga o erro para fora do getCachedData (evitando gravar lote parcial/vazio no memoryCache)
+          if (collected.length > 0) {
+            (chunkErr as any).__partialOrders = sortOrdersByCreationDateDesc(collected);
           }
-        } catch {}
-
-        handleFirestoreError(chunkErr, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
-        return [];
+          throw chunkErr;
+        }
+      });
+    } catch (err: any) {
+      // Se já havia carregado parte dos lotes antes de uma falha transitória, retorna sem gravar no cache em memória
+      if (Array.isArray(err?.__partialOrders) && err.__partialOrders.length > 0) {
+        console.warn(`[getServiceOrders] Falha após carregar ${err.__partialOrders.length} O.S.; retornando lote parcial sem cachear:`, err);
+        return err.__partialOrders;
       }
-    });
+
+      try {
+        const cacheSnap = await getDocsFromCache(baseQuery);
+        if (!cacheSnap.empty) {
+          console.warn('[getServiceOrders] Usando cache persistente local após falha de rede.');
+          const cachedOrders = cacheSnap.docs.map(d =>
+            normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
+          );
+          return sortOrdersByCreationDateDesc(cachedOrders);
+        }
+      } catch {}
+
+      handleFirestoreError(err, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
+      return [];
+    }
   },
 
   async getServiceOrdersByAddress(addressId: string): Promise<ServiceOrder[]> {
@@ -4385,6 +5506,7 @@ export const dataService = {
     status?: string;
     workshopOnly?: boolean;
     hasDateFilter?: boolean;
+    forceRefresh?: boolean;
   }): Promise<{ orders: ServiceOrder[]; lastDoc: any; hasMore: boolean; mode: 'cursor' | 'filtered_all' }> {
     const pageSize = options.pageSize || 25;
     const baseRef = collection(db, COLLECTIONS.SERVICE_ORDERS);
@@ -4432,30 +5554,44 @@ export const dataService = {
       }
     }
 
-    // Com filtros ativos (Status, Oficina, Período ou Cliente): usa o filtro mais seletivo no servidor sem exigir índice composto
+    // Com filtros ativos (Status, Oficina, Período ou Cliente):
     try {
-      const serverConstraints: any[] = [];
-      if (options.clientId) {
-        serverConstraints.push(where('clientId', '==', options.clientId));
-      } else if (options.workshopOnly) {
-        serverConstraints.push(where('isWorkshop', '==', true));
-      } else if (hasStatusFilter && options.status) {
-        serverConstraints.push(where('status', '==', options.status));
-      } else if (hasTechFinalizedFilter) {
-        serverConstraints.push(where('techFinalized', '==', true));
+      const fullCacheKey = options.clientId ? `service_orders_client_${options.clientId}` : 'service_orders_all';
+      const cachedFull = !options.forceRefresh ? memoryCache[fullCacheKey] : undefined;
+      const isFullCacheWarm = Boolean(cachedFull && (Date.now() - cachedFull.timestamp < TTL_CONFIG.service_orders));
+
+      // Se a lista completa já estiver em cache válido na RAM, retorna instantaneamente (0ms e 0 leituras)
+      if (isFullCacheWarm && cachedFull) {
+        return { orders: cachedFull.data as ServiceOrder[], lastDoc: null, hasMore: false, mode: 'filtered_all' };
       }
 
-      if (serverConstraints.length > 0) {
-        const q = query(baseRef, ...serverConstraints);
-        const snapshot = await getDocs(q, 30000);
-        const orders = snapshot.docs.map(d =>
-          normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
-        );
-        return { orders: sortOrdersByCreationDateDesc(orders), lastDoc: null, hasMore: false, mode: 'filtered_all' };
+      // Atalho ultrarrápido sempre que "Apenas Oficina" estiver ativo (mesmo combinado com status ou período)
+      if (options.workshopOnly) {
+        const workshopCacheKey = `service_orders_workshop_${options.clientId || 'all'}`;
+        if (options.forceRefresh) {
+          delete memoryCache[workshopCacheKey];
+        }
+        const workshopOrders = await getCachedData(workshopCacheKey, async () => {
+          const workshopQuery = options.clientId
+            ? query(baseRef, where('clientId', '==', options.clientId), where('isWorkshop', '==', true))
+            : query(baseRef, where('isWorkshop', '==', true));
+          const snapshot = await getDocs(workshopQuery, 30000);
+          const list = snapshot.docs.map(d =>
+            normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder)
+          );
+          return sortOrdersByCreationDateDesc(list);
+        });
+        return { orders: workshopOrders, lastDoc: null, hasMore: false, mode: 'filtered_all' };
       }
 
-      // Caso tenha apenas filtro de data na lista principal, busca com getServiceOrders (em lotes/cache) para aplicar regra exata de data de finalização
-      const allOrders = await this.getServiceOrders(options.clientId);
+      // Para filtros de Status (ex.: Em Aberto, Em Andamento, Pré-Finalizada, Finalizada, Cancelada), Período ou Cliente:
+      // Utiliza getServiceOrders em lotes seguros com cache em memória.
+      // Isso evita travamentos em consultas únicas gigantes, garante que O.S. legadas/técnicas normalizadas
+      // (ex.: status 'finalizada' sem adminFinalized -> 'aberta') apareçam corretamente em "Em Aberto"
+      // e torna a troca entre os botões de status instantânea (0ms após o primeiro carregamento).
+      const allOrders = await this.getServiceOrders(options.clientId, undefined, {
+        forceRefresh: options.forceRefresh
+      });
       return { orders: allOrders, lastDoc: null, hasMore: false, mode: 'filtered_all' };
     } catch (e) {
       handleFirestoreError(e, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
@@ -4541,6 +5677,41 @@ export const dataService = {
     }
   },
 
+  // Busca sob demanda de O.S. por uma lista de addressIds (usa chunks de 30 no operador 'in' do Firestore)
+  async findServiceOrdersByAddressIds(addressIds: string[], clientId?: string): Promise<ServiceOrder[]> {
+    const uniqueIds = Array.from(new Set(addressIds.map(id => String(id || '').trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+
+    const baseRef = collection(db, COLLECTIONS.SERVICE_ORDERS);
+    const chunks: string[][] = [];
+    for (let i = 0; i < uniqueIds.length; i += 30) {
+      chunks.push(uniqueIds.slice(i, i + 30));
+    }
+
+    try {
+      const settled = await Promise.allSettled(
+        chunks.map(chunk => getDocs(query(baseRef, where('addressId', 'in', chunk)), 25000))
+      );
+
+      const foundMap = new Map<string, ServiceOrder>();
+      for (const res of settled) {
+        if (res.status === 'fulfilled' && res.value?.docs) {
+          for (const d of res.value.docs) {
+            const parsed = normalizeServiceOrderStatus({ id: d.id, ...(d.data() as any) } as ServiceOrder);
+            if (!clientId || parsed.clientId === clientId) {
+              foundMap.set(parsed.id, parsed);
+            }
+          }
+        }
+      }
+
+      return sortOrdersByCreationDateDesc(Array.from(foundMap.values()));
+    } catch (e) {
+      handleFirestoreError(e, OperationType.LIST, COLLECTIONS.SERVICE_ORDERS);
+      throw e;
+    }
+  },
+
   // Consulta sob demanda para o Relatório Avançado de O.S. (busca apenas o recorte definido pelos filtros)
   async queryServiceOrdersForReport(filters: {
     clientId?: string;
@@ -4563,7 +5734,7 @@ export const dataService = {
         serverQuery = query(baseRef, where('clientId', '==', filters.clientId));
       } else if (filters.workshopFilter === 'workshop_only') {
         serverQuery = query(baseRef, where('isWorkshop', '==', true));
-      } else if (filters.status && filters.status !== 'all') {
+      } else if (filters.status && filters.status !== 'all' && filters.status !== 'aberta' && filters.status !== 'tech_finalized') {
         serverQuery = query(baseRef, where('status', '==', filters.status));
       } else if (filters.serviceCompany && filters.serviceCompany !== 'all') {
         serverQuery = query(baseRef, where('serviceCompany', '==', filters.serviceCompany));
@@ -4926,7 +6097,13 @@ export const dataService = {
         isWorkshop: normalizedInput.isWorkshop ? 'Sim (Oficina)' : 'Não',
         totalValue: typeof normalizedInput.totalValue === 'number' ? `R$ ${normalizedInput.totalValue.toFixed(2)}` : 'R$ 0,00',
         technician: (normalizedInput as any).technicianName || (normalizedInput as any).technician1 || normalizedInput.technicianId || 'Não atribuído',
-        type: normalizedInput.type || 'Manutenção Corretiva'
+        type: normalizedInput.type || 'Manutenção Corretiva',
+        ...(normalizedInput.equipmentName ? { equipment: normalizedInput.equipmentName } : {}),
+        ...(normalizedInput.description ? { description: String(normalizedInput.description).slice(0, 240) } : {}),
+        ...(normalizedInput.diagnosis ? { diagnosis: String(normalizedInput.diagnosis).slice(0, 240) } : {}),
+        ...(normalizedInput.solution ? { solution: String(normalizedInput.solution).slice(0, 240) } : {}),
+        servicesCount: Array.isArray(normalizedInput.services) ? normalizedInput.services.length : 0,
+        productsCount: Array.isArray(normalizedInput.products) ? normalizedInput.products.length : 0
       };
 
       if (isFinalizeAction) {
@@ -5038,6 +6215,7 @@ export const dataService = {
             actionDetails: `Cancelamento automático pela O.S. ${osLabel}`
           });
           clearCache('service_calls_');
+          void this.syncActivePublicCallsShareIfExists();
         }
       }
       return linkedCallId;
@@ -5108,6 +6286,7 @@ export const dataService = {
         });
         clearCache('service_calls_');
         clearCache('service_orders_');
+        void this.syncActivePublicCallsShareIfExists();
         return createdRef.id;
       }
 
@@ -5141,6 +6320,7 @@ export const dataService = {
       if (Object.keys(patch).length > 0) {
         await updateDoc(doc(db, COLLECTIONS.SERVICE_CALLS, linkedCallId), patch);
         clearCache('service_calls_');
+        void this.syncActivePublicCallsShareIfExists();
       }
 
       if (existingOrderData?.linkedWorkshopCallId !== linkedCallId) {
@@ -5182,6 +6362,7 @@ export const dataService = {
           actionDetails: `Concluído automaticamente ao desativar OFICINA na O.S. ${osLabel}`
         });
         clearCache('service_calls_');
+        void this.syncActivePublicCallsShareIfExists();
       }
     }
 
@@ -5260,7 +6441,13 @@ export const dataService = {
       if (data.technicianId) historySummary.technician = data.technicianId;
       historySummary.actionDetails = isFinalize ? 'Finalização da O.S.' : 'Edição e atualização da O.S.';
 
-      await historyService.log(id, 'ServiceOrder', actionName, historySummary);
+      if (auth.currentUser) {
+        try {
+          await historyService.log(id, 'ServiceOrder', actionName, historySummary);
+        } catch (histErr) {
+          console.warn('[updateServiceOrder] Aviso ao gravar histórico:', histErr);
+        }
+      }
       clearCache('service_orders_');
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, `${COLLECTIONS.SERVICE_ORDERS}/${id}`);
@@ -5303,10 +6490,11 @@ export const dataService = {
     try {
       const cleanData = clean({
         status: 'aberta',
+        adminFinalized: false,
         updatedAt: serverTimestamp()
       });
       await updateDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, id), cleanData);
-      await historyService.log(id, 'ServiceOrder', 'Reopen', { message: 'Ordem de serviço reaberta' });
+      await historyService.log(id, 'ServiceOrder', 'Reopen', { message: 'Ordem de serviço reaberta preservando todos os dados' });
       clearCache('service_orders_');
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, `${COLLECTIONS.SERVICE_ORDERS}/${id}`);

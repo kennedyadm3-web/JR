@@ -33,6 +33,7 @@ import {
   Pencil,
   Image as ImageIcon,
   ClipboardCheck,
+  Save,
   RefreshCw,
   BookOpen,
   Plus,
@@ -62,29 +63,11 @@ import { formatEquipmentOptionLabel } from './ServiceOrdersView';
 import { format, parseISO } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import ExcelJS from 'exceljs';
-import { cn, generateInitialOsNumber, matchesTechnician } from '../lib/utils';
+import { cn, generateInitialOsNumber, matchesTechnician, formatDateFlexible, getSingleRecordAuthDate } from '../lib/utils';
 import { buildTechnicianIndex, normalizeTechString, isStaffName } from '../lib/technicianIndex';
 
 const formatDateSafe = (dateStr: string | null | undefined, formatStr: string = 'dd/MM/yyyy'): string => {
-  if (!dateStr) return '';
-  // Se estiver solicitando horário mas a string for apenas data (sem horário), não exibir horário fake 00:00:00
-  if ((formatStr.includes('HH') || formatStr.includes('mm')) && !dateStr.includes('T') && !dateStr.includes(' ') && !dateStr.includes(':')) {
-    return '';
-  }
-  try {
-    const parsed = parseISO(dateStr);
-    if (isNaN(parsed.getTime())) {
-      const fallbackDate = new Date(dateStr);
-      if (isNaN(fallbackDate.getTime())) {
-        return dateStr || '';
-      }
-      return format(fallbackDate, formatStr);
-    }
-    return format(parsed, formatStr);
-  } catch (err) {
-    console.warn('Erro ao formatar data de forma segura:', dateStr, err);
-    return dateStr || '';
-  }
+  return formatDateFlexible(dateStr, formatStr);
 };
 
 /**
@@ -789,6 +772,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
 
   // Track direct inputs for notes to avoid re-render lag
   const [editingNotes, setEditingNotes] = useState<Record<string, string>>({});
+  const [savedRouteNotesId, setSavedRouteNotesId] = useState<string | null>(null);
 
   const handleUpdateRecord = async (record: MaintenanceRecord, updates: Partial<MaintenanceRecord>) => {
     setSavingId(record.id);
@@ -807,11 +791,37 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
           return r;
         });
       });
+      setLivePreCompletedRecords(prev => prev.map(r => r.id === record.id ? { ...r, ...updates } : r));
+      setRecentApprovedRecords(prev => prev.map(r => r.id === record.id ? { ...r, ...updates } : r));
     } catch (e) {
       console.error(e);
     } finally {
       setSavingId(null);
     }
+  };
+
+  const getApprovalRecordWithPendingNotes = (record: MaintenanceRecord): MaintenanceRecord => {
+    if (editingNotes[record.id] !== undefined && editingNotes[record.id] !== (record.routeNotes || '')) {
+      return { ...record, routeNotes: editingNotes[record.id] };
+    }
+    return record;
+  };
+
+  const handleSaveApprovalRouteNotes = async (record: MaintenanceRecord, explicitValue?: string): Promise<MaintenanceRecord> => {
+    const nextNotes = explicitValue !== undefined
+      ? explicitValue
+      : (editingNotes[record.id] !== undefined ? editingNotes[record.id] : (record.routeNotes || ''));
+    const currentNotes = record.routeNotes || '';
+    if (nextNotes === currentNotes) {
+      return record;
+    }
+    const updatedRecord: MaintenanceRecord = { ...record, routeNotes: nextNotes };
+    await handleUpdateRecord(record, { routeNotes: nextNotes });
+    setSavedRouteNotesId(record.id);
+    setTimeout(() => {
+      setSavedRouteNotesId(prev => (prev === record.id ? null : prev));
+    }, 2200);
+    return updatedRecord;
   };
 
   const handlePhotoUpload = (eqId: string, photoIndex: number, file: File) => {
@@ -2648,13 +2658,14 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
         
         let statusText = 'Pendente';
         if (item.checked && !item.skipped) statusText = 'Concluído';
-        if (item.skipped) statusText = ''; // Coluna em branco para máquina pulada
+        if (item.skipped) statusText = 'Sala fechada';
         
         let itemObs = item.notes || '';
         if (item.skipped) {
           const just = (item.justification || '').trim();
           const n = (item.notes || '').trim();
-          itemObs = just && n && just !== n ? `${just} - ${n}` : (just || n || '');
+          const normalizedJust = just.toLowerCase() === 'sala fechada' ? '' : just;
+          itemObs = normalizedJust && n && normalizedJust !== n ? `${normalizedJust} - ${n}` : (normalizedJust || n || '');
         }
 
         row.getCell(7).value = statusText;
@@ -4217,7 +4228,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                   />
                                 </div>
                                 <div className="flex justify-between items-center mt-2 text-[10px] font-bold text-gray-500 uppercase tracking-wider">
-                                  <span>Realizadas: {checkedCount} {skippedCount > 0 ? `(${skippedCount} puladas)` : ''}{removedCount > 0 ? ` (${removedCount} excluídas)` : ''}</span>
+                                  <span>Realizadas: {checkedCount} {skippedCount > 0 ? `(${skippedCount} sala fechada)` : ''}{removedCount > 0 ? ` (${removedCount} excluídas)` : ''}</span>
                                   <span>Restantes: {remainingCount}</span>
                                 </div>
                               </div>
@@ -5400,7 +5411,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                               <>
                                 <button
                                   type="button"
-                                  onClick={() => setPreviewApprovalRecord(record)}
+                                  onClick={async () => {
+                                    const synced = await handleSaveApprovalRouteNotes(record);
+                                    setPreviewApprovalRecord(synced);
+                                  }}
                                   className="px-3 py-2 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5"
                                   title="Visualizar a folha de atendimento oficial na tela"
                                 >
@@ -5409,11 +5423,12 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => {
+                                  onClick={async () => {
+                                    const synced = await handleSaveApprovalRouteNotes(record);
                                     setIsPrintingBlank(false);
                                     setPrintPhotosOption(true);
                                     setPrintGeneralNotesOption(true);
-                                    setIsPrintingChecklist(record);
+                                    setIsPrintingChecklist(synced);
                                     setTimeout(() => window.print(), 400);
                                   }}
                                   className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-black rounded-xl shadow-xs hover:shadow-sm transition-all cursor-pointer flex items-center gap-1.5"
@@ -5423,7 +5438,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleMoveToPendingApproval(record)}
+                                  onClick={() => handleMoveToPendingApproval(getApprovalRecordWithPendingNotes(record))}
                                   disabled={processingApproval}
                                   className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 hover:text-amber-900 border border-amber-200 text-amber-800 text-xs font-bold rounded-xl transition-all cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                                   title="Mover de volta para a fila de Aguardando Aprovação para homologação formal"
@@ -5433,7 +5448,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleRejectRecord(record)}
+                                  onClick={() => handleRejectRecord(getApprovalRecordWithPendingNotes(record))}
                                   disabled={processingApproval}
                                   className="px-3.5 py-2 bg-slate-100 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 border border-slate-200 text-slate-600 text-xs font-bold rounded-xl transition-all cursor-pointer disabled:opacity-50"
                                   title="Reverter status para rascunho caso precise ser corrigido"
@@ -5445,7 +5460,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                               <>
                                 <button
                                   type="button"
-                                  onClick={() => setPreviewApprovalRecord(record)}
+                                  onClick={async () => {
+                                    const synced = await handleSaveApprovalRouteNotes(record);
+                                    setPreviewApprovalRecord(synced);
+                                  }}
                                   className="px-3 py-2 bg-white hover:bg-slate-50 border border-slate-300 hover:border-slate-400 text-slate-700 hover:text-slate-900 text-xs font-bold rounded-xl shadow-2xs transition-all cursor-pointer flex items-center gap-1.5"
                                   title="Pré-visualizar a folha de atendimento oficial antes de homologar"
                                 >
@@ -5454,7 +5472,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleRejectRecord(record)}
+                                  onClick={() => handleRejectRecord(getApprovalRecordWithPendingNotes(record))}
                                   disabled={processingApproval}
                                   className="px-4 py-2 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-xs font-black rounded-xl transition-all cursor-pointer disabled:opacity-50"
                                 >
@@ -5462,7 +5480,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => setRecordToHomologate(record)}
+                                  onClick={async () => {
+                                    const synced = await handleSaveApprovalRouteNotes(record);
+                                    setRecordToHomologate(synced);
+                                  }}
                                   disabled={processingApproval}
                                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl shadow-xs hover:shadow-sm transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                                 >
@@ -5633,20 +5654,70 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                           </div>
                         </div>
 
-                        {/* RELATÓRIO TÉCNICO / OBSERVAÇÕES GERAIS DO ATENDIMENTO */}
-                        {record.routeNotes && record.routeNotes.trim().length > 0 && (
-                          <div className="mt-4 p-4 bg-blue-50/60 border border-blue-200 rounded-2xl">
-                            <div className="flex items-center gap-2 mb-1.5">
-                              <FileText className="w-4 h-4 text-blue-600 shrink-0" />
-                              <span className="text-[10px] font-black uppercase tracking-wider text-blue-900">
-                                Relatório Técnico / Observações Gerais do Atendimento
-                              </span>
+                        {/* RELATÓRIO TÉCNICO / OBSERVAÇÕES GERAIS DO ATENDIMENTO (EDITÁVEL PELO ADMINISTRATIVO) */}
+                        {(() => {
+                          const routeNotesVal = editingNotes[record.id] !== undefined
+                            ? editingNotes[record.id]
+                            : (record.routeNotes || '');
+                          const hasUnsavedRouteNotes = editingNotes[record.id] !== undefined && editingNotes[record.id] !== (record.routeNotes || '');
+                          const isSavingNotes = savingId === record.id;
+                          const isJustSaved = savedRouteNotesId === record.id && !hasUnsavedRouteNotes;
+
+                          return (
+                            <div className="mt-4 p-4 bg-blue-50/60 border border-blue-200 rounded-2xl">
+                              <div className="flex items-center justify-between gap-2 flex-wrap mb-1.5">
+                                <div className="flex items-center gap-2">
+                                  <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                                  <span className="text-[10px] font-black uppercase tracking-wider text-blue-900">
+                                    Relatório Técnico / Observações Gerais do Atendimento
+                                  </span>
+                                  <span className="text-[9.5px] font-bold text-blue-600 bg-white border border-blue-200 px-1.5 py-0.5 rounded-md">
+                                    Editável
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  {isSavingNotes && (
+                                    <span className="text-[10px] font-bold text-blue-700 flex items-center gap-1">
+                                      <RefreshCw className="w-3 h-3 animate-spin" />
+                                      Salvando...
+                                    </span>
+                                  )}
+                                  {isJustSaved && !isSavingNotes && (
+                                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md flex items-center gap-1">
+                                      <Check className="w-3 h-3" />
+                                      Alterações salvas
+                                    </span>
+                                  )}
+                                  {hasUnsavedRouteNotes && !isSavingNotes && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSaveApprovalRouteNotes(record, routeNotesVal)}
+                                      className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black uppercase tracking-wider rounded-lg transition-colors cursor-pointer flex items-center gap-1 shadow-2xs"
+                                    >
+                                      <Save className="w-3 h-3" />
+                                      Salvar Relatório
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                              <textarea
+                                rows={3}
+                                value={routeNotesVal}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setEditingNotes(prev => ({ ...prev, [record.id]: val }));
+                                }}
+                                onBlur={() => {
+                                  if (hasUnsavedRouteNotes) {
+                                    handleSaveApprovalRouteNotes(record, routeNotesVal);
+                                  }
+                                }}
+                                placeholder="Digite ou edite o relatório técnico / observações gerais antes de aprovar..."
+                                className="w-full text-xs font-semibold text-slate-800 leading-relaxed bg-white border border-blue-200 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 rounded-xl px-3.5 py-2.5 outline-none resize-y transition-all"
+                              />
                             </div>
-                            <p className="text-xs font-semibold text-slate-800 whitespace-pre-line leading-relaxed bg-white border border-blue-100 rounded-xl px-3.5 py-2.5">
-                              {record.routeNotes}
-                            </p>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
 
                       {showApprovalPhotos && (
@@ -6066,12 +6137,16 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                           {formatBtus(eq.btus)} BTUs
                                         </div>
 
-                                        {/* JUSTIFICATIVA DE MÁQUINA PULADA */}
+                                        {/* JUSTIFICATIVA DE SALA FECHADA */}
                                         {!isRemovalRequested && isSkipped && (
                                           <div className="mt-1.5">
                                             <span className="inline-flex items-center gap-1 bg-amber-100 text-amber-900 border border-amber-300 font-bold px-2 py-0.5 rounded text-[10px]">
                                               <AlertCircle className="w-3 h-3 text-amber-700 shrink-0" />
-                                              <span>Pulada: {item?.justification || 'Sem justificativa'}</span>
+                                              <span>
+                                                {item?.justification && item.justification.trim().toLowerCase() !== 'sala fechada'
+                                                  ? `Sala fechada: ${item.justification}`
+                                                  : 'Sala fechada'}
+                                              </span>
                                             </span>
                                           </div>
                                         )}
@@ -6986,22 +7061,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
 
         const cycleParts = getFormattedCycleParts();
         
-        const uniqueDatesSet = new Set<string>();
-        if (isPrintingChecklist && isPrintingChecklist.checklist) {
-          isPrintingChecklist.checklist.forEach(item => {
-            if (item && item.checkedAt) {
-              try {
-                const dateStr = formatDateSafe(item.checkedAt, 'dd/MM/yyyy');
-                if (dateStr) uniqueDatesSet.add(dateStr);
-              } catch (e) {}
-            }
-          });
-        }
-        if (uniqueDatesSet.size === 0 && isPrintingChecklist.executionDate) {
-          uniqueDatesSet.add(formatDateSafe(isPrintingChecklist.executionDate, 'dd/MM/yyyy'));
-        }
-        const uniquePrintDates = Array.from(uniqueDatesSet).sort();
-        const printDatesText = uniquePrintDates.length > 0 ? uniquePrintDates.join(', ') : format(new Date(), 'dd/MM/yyyy');
+        const printDatesText = getSingleRecordAuthDate(isPrintingChecklist, format(new Date(), 'dd/MM/yyyy'));
         
         const printCompanyKey = printClient?.serviceCompany || (isPrintingChecklist as any)?.serviceCompany || 'lefrio';
         const cachedCompany = getCompanyConfigFromCache(printCompanyKey);
@@ -7149,10 +7209,11 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                     if (isSkipped) {
                       const just = (found.justification || '').trim();
                       const n = (found.notes || '').trim();
-                      if (just && n && just !== n) {
-                        obsValue = `${just} - ${n}`;
+                      const normalizedJust = just.toLowerCase() === 'sala fechada' ? '' : just;
+                      if (normalizedJust && n && normalizedJust !== n) {
+                        obsValue = `${normalizedJust} - ${n}`;
                       } else {
-                        obsValue = just || n || '';
+                        obsValue = normalizedJust || n || '';
                       }
                     } else {
                       obsValue = (found.notes || '').trim();
@@ -7168,21 +7229,15 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                     if (isChecked && !isSkipped) {
                       let timeText = '';
                       if (found?.checkedAt) {
-                        try {
-                          timeText = ' ' + formatDateSafe(found.checkedAt, 'HH:mm');
-                        } catch (e) {
-                          if (found.checkedAt.includes('T')) {
-                            const parts = found.checkedAt.split('T')[1];
-                            if (parts) {
-                              timeText = ' ' + parts.substring(0, 5);
-                            }
-                          }
+                        const formattedTime = formatDateSafe(found.checkedAt, 'HH:mm');
+                        if (formattedTime) {
+                          timeText = ' ' + formattedTime;
                         }
                       }
                       statusText = `(APP: ${itemDate}${timeText} ${isPrintingChecklist.technician1 || 'Técnico'})`;
                     } else if (isSkipped) {
-                      // Máquina pulada: coluna de visto deve ficar em branco na folha de impressão
-                      statusText = '';
+                      // Máquina não realizada pelo técnico: exibir "Sala fechada" na folha de impressão
+                      statusText = 'SALA FECHADA';
                     }
                   }
 
