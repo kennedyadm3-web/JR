@@ -180,7 +180,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val countsByDate = LinkedHashMap<String, Int>()
         val pendingByDate = LinkedHashMap<String, Int>()
         for (isoDay in retentionDates) {
-            val dayOrders = techOrders.filter { (it.plannedDate).trim().take(10) == isoDay }
+            val dayOrders = techOrders.filter { (it.plannedDate ?: "").trim().take(10) == isoDay }
             countsByDate[isoDay] = dayOrders.size
             pendingByDate[isoDay] = dayOrders.count { it.status != "finalizada" }
         }
@@ -213,7 +213,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         // Exibe estritamente os endereços (preventivas e O.S.) salvos offline para aquela data escolhida.
         if (isCustomDate) {
             val dateOrders = techOrders.filter { o ->
-                val pDate = o.plannedDate.trim().take(10)
+                val pDate = (o.plannedDate ?: "").trim().take(10)
                 pDate == selectedDate
             }.sortedWith(
                 compareBy<ServiceOrderEntity>(
@@ -246,12 +246,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         // 1. Preventivas: NUNCA mostrar datas futuras (> todayDate) nem fora da janela de 5 dias (< minPastDate).
         // Se houver agendadas para hoje, exibe hoje; senão, exibe a última data agendada dentro dos últimos 5 dias.
         val eligiblePreventives = preventives.filter { o ->
-            val pDate = o.plannedDate.trim().take(10)
+            val pDate = (o.plannedDate ?: "").trim().take(10)
             DateTimeUtils.isIsoDate(pDate) && pDate <= todayDate && pDate >= minPastDate
         }
 
         val syncedDatesDesc = eligiblePreventives
-            .map { it.plannedDate.trim().take(10) }
+            .map { (it.plannedDate ?: "").trim().take(10) }
             .distinct()
             .sortedDescending()
 
@@ -261,7 +261,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val visiblePreventives = eligiblePreventives.filter { o ->
-            val pDate = o.plannedDate.trim().take(10)
+            val pDate = (o.plannedDate ?: "").trim().take(10)
             if (activePreventiveDate != null) {
                 pDate == activePreventiveDate
             } else {
@@ -272,7 +272,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         // 2. Ordens de Serviço (corretivas):
         // Exibe O.S. em aberto/em andamento (não futuras) + O.S. de hoje (finalizadas de dias anteriores ficam acessíveis no calendário).
         val visibleNonPreventives = nonPreventives.filter { o ->
-            val pDate = o.plannedDate.trim().take(10)
+            val pDate = (o.plannedDate ?: "").trim().take(10)
             val isFuture = DateTimeUtils.isIsoDate(pDate) && pDate > todayDate
             if (isFuture) return@filter false
             val isActiveOpen = o.status == "aberta" || o.status == "em_andamento"

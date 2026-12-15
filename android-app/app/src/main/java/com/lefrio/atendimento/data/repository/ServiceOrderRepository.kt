@@ -154,7 +154,7 @@ class ServiceOrderRepository(private val context: Context) {
             val hasPendingSync = !localOrder.isSyncedWithServer || localOrder.id in protectedOrderIds
             if (hasPendingSync) continue
 
-            val pDate = localOrder.plannedDate.trim().take(10)
+            val pDate = (localOrder.plannedDate ?: "").trim().take(10)
             if (!DateTimeUtils.isIsoDate(pDate) || pDate >= minRetentionDate) continue
 
             val isPrevOrder = localOrder.id.startsWith("PREV_") || localOrder.type.contains("PREVENTIVA", ignoreCase = true)
