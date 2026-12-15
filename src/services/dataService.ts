@@ -5900,6 +5900,40 @@ export const dataService = {
     }
   },
 
+  async getServiceOrderSummariesByIds(ids: string[]): Promise<Record<string, { osNumber?: string; clientName?: string; addressStreet?: string }>> {
+    const uniqueIds = Array.from(new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 25);
+    const result: Record<string, { osNumber?: string; clientName?: string; addressStreet?: string }> = {};
+    if (uniqueIds.length === 0) return result;
+
+    await Promise.all(
+      uniqueIds.map(async (id) => {
+        try {
+          const summary = await getCachedData(
+            `service_order_summary_${id}`,
+            async () => {
+              const docSnap = await getDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, id));
+              if (!docSnap.exists()) return null;
+              const raw = docSnap.data() as any;
+              return {
+                osNumber: raw?.osNumber ? String(raw.osNumber) : undefined,
+                clientName: raw?.clientName ? String(raw.clientName) : undefined,
+                addressStreet: (raw?.addressStreet || raw?.clientAddress) ? String(raw.addressStreet || raw.clientAddress) : undefined,
+              };
+            },
+            15 * 60 * 1000
+          );
+          if (summary) {
+            result[id] = summary;
+          }
+        } catch {
+          // Ignora falhas individuais de leitura ao enriquecer histórico
+        }
+      })
+    );
+
+    return result;
+  },
+
   async getServiceOrderByShareToken(token: string): Promise<ServiceOrder | null> {
     try {
       const cleanToken = String(token || '').trim();
@@ -6416,30 +6450,41 @@ export const dataService = {
       await updateDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, id), cleanData);
 
       // Sincroniza chamado de oficina quando isWorkshop ou cancelamento for alterado via updateServiceOrder
+      let fetchedExistingForHistory: any = null;
       if (!options?.skipWorkshopSync && (data.isWorkshop !== undefined || data.status === 'cancelada')) {
         try {
           const snap = await getDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, id));
           if (snap.exists()) {
-            const fullOrder = { id, ...snap.data(), ...data } as ServiceOrder;
-            await this.syncWorkshopCallForServiceOrder(fullOrder, snap.data());
+            fetchedExistingForHistory = snap.data();
+            const fullOrder = { id, ...fetchedExistingForHistory, ...data } as ServiceOrder;
+            await this.syncWorkshopCallForServiceOrder(fullOrder, fetchedExistingForHistory);
           }
         } catch (wsErr) {
           console.warn(`[updateServiceOrder] Falha ao sincronizar chamado de oficina da O.S. ${id}:`, wsErr);
         }
       }
 
-      const isFinalize = data.status === 'finalizada' || data.adminFinalized || data.status === 'pre_finalizada';
-      const actionName = isFinalize ? 'Finalize' : 'Update';
+      const isCancel = data.status === 'cancelada';
+      const isFinalize = !isCancel && (data.status === 'finalizada' || data.adminFinalized || data.status === 'pre_finalizada');
+      const actionName = isCancel ? 'Cancel' : (isFinalize ? 'Finalize' : 'Update');
+
+      const resolvedOsNum = data.osNumber || fetchedExistingForHistory?.osNumber || (id && !id.startsWith('OS_') ? id : undefined);
+      const resolvedClient = data.clientName || fetchedExistingForHistory?.clientName;
+      const resolvedAddress = data.addressStreet || data.clientAddress || fetchedExistingForHistory?.addressStreet || fetchedExistingForHistory?.clientAddress;
 
       const historySummary: any = {};
-      if (data.osNumber) historySummary.osNumber = `#${data.osNumber}`;
-      if (data.clientName) historySummary.client = data.clientName;
-      if (data.addressStreet) historySummary.address = data.addressStreet;
+      if (resolvedOsNum) historySummary.osNumber = `#${String(resolvedOsNum).replace(/^#/, '')}`;
+      if (resolvedClient) historySummary.client = resolvedClient;
+      if (resolvedAddress) historySummary.address = resolvedAddress;
       if (data.status) historySummary.status = data.status;
       if (data.isWorkshop !== undefined) historySummary.isWorkshop = data.isWorkshop ? 'Sim (Oficina)' : 'Não';
       if (data.totalValue !== undefined) historySummary.totalValue = `R$ ${Number(data.totalValue).toFixed(2)}`;
       if (data.technicianId) historySummary.technician = data.technicianId;
-      historySummary.actionDetails = isFinalize ? 'Finalização da O.S.' : 'Edição e atualização da O.S.';
+      historySummary.actionDetails = isCancel
+        ? 'Ordem de serviço cancelada'
+        : isFinalize
+          ? 'Finalização da O.S.'
+          : 'Edição e atualização da O.S.';
 
       if (auth.currentUser) {
         try {
@@ -6479,7 +6524,18 @@ export const dataService = {
         console.warn(`[cancelServiceOrder] Falha ao cancelar chamado de oficina da O.S. ${id}:`, wsErr);
       }
 
-      await historyService.log(id, 'ServiceOrder', 'Cancel', { message: 'Ordem de serviço cancelada' });
+      const resolvedOsNumber = existingData?.osNumber
+        ? `#${String(existingData.osNumber).replace(/^#/, '')}`
+        : (id && !id.startsWith('OS_') ? `#${id}` : undefined);
+      const cancelHistory: Record<string, any> = {};
+      if (resolvedOsNumber) cancelHistory.osNumber = resolvedOsNumber;
+      if (existingData?.clientName) cancelHistory.client = existingData.clientName;
+      if (existingData?.addressStreet || existingData?.clientAddress) {
+        cancelHistory.address = existingData.addressStreet || existingData.clientAddress;
+      }
+      cancelHistory.actionDetails = 'Ordem de serviço cancelada';
+
+      await historyService.log(id, 'ServiceOrder', 'Cancel', cancelHistory);
       clearCache('service_orders_');
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, `${COLLECTIONS.SERVICE_ORDERS}/${id}`);
@@ -6488,13 +6544,31 @@ export const dataService = {
 
   async reopenServiceOrder(id: string) {
     try {
+      let existingData: any = null;
+      try {
+        const snap = await getDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, id));
+        if (snap.exists()) existingData = snap.data();
+      } catch {}
+
       const cleanData = clean({
         status: 'aberta',
         adminFinalized: false,
         updatedAt: serverTimestamp()
       });
       await updateDoc(doc(db, COLLECTIONS.SERVICE_ORDERS, id), cleanData);
-      await historyService.log(id, 'ServiceOrder', 'Reopen', { message: 'Ordem de serviço reaberta preservando todos os dados' });
+
+      const resolvedOsNumber = existingData?.osNumber
+        ? `#${String(existingData.osNumber).replace(/^#/, '')}`
+        : (id && !id.startsWith('OS_') ? `#${id}` : undefined);
+      const reopenHistory: Record<string, any> = {};
+      if (resolvedOsNumber) reopenHistory.osNumber = resolvedOsNumber;
+      if (existingData?.clientName) reopenHistory.client = existingData.clientName;
+      if (existingData?.addressStreet || existingData?.clientAddress) {
+        reopenHistory.address = existingData.addressStreet || existingData.clientAddress;
+      }
+      reopenHistory.actionDetails = 'Ordem de serviço reaberta preservando todos os dados';
+
+      await historyService.log(id, 'ServiceOrder', 'Reopen', reopenHistory);
       clearCache('service_orders_');
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, `${COLLECTIONS.SERVICE_ORDERS}/${id}`);

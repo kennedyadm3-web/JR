@@ -338,133 +338,7 @@ fun OrderDetailScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.White)
             )
         },
-        containerColor = Color(0xFFF8FAFC),
-        bottomBar = {
-            uiState.order?.let { order ->
-                val isFinalized = order.status == "finalizada" || order.status == "pre_finalizada"
-                val isPreventiveOrder = order.type.contains("PREVENTIVA", ignoreCase = true) ||
-                    order.id.startsWith("PREV_")
-                val requiresChecklist = isPreventiveOrder || uiState.totalCount > 0
-
-                val minFiscalChars = 4
-                val isFiscalNameValid = uiState.fiscalName.trim().length >= minFiscalChars
-                val isFiscalDocValid = uiState.fiscalDoc.trim().length >= minFiscalChars
-                val isFiscalRoleValid = !isPreventiveOrder || uiState.fiscalRole.trim().length >= minFiscalChars
-                val isFiscalContactValid = !isPreventiveOrder || uiState.fiscalContact.trim().length >= minFiscalChars
-                val isSignatureValid = signaturePaths.isNotEmpty() || !order.clientSignaturePath.isNullOrBlank()
-                val isChecklistValid = !requiresChecklist || uiState.completedCount > 0
-
-                val missingRequirements = buildList {
-                    if (!isChecklistValid) add("Ao menos 1 máquina")
-                    if (!isFiscalNameValid) add("Nome do fiscal (mín. 4)")
-                    if (!isFiscalDocValid) add("Matrícula/CPF (mín. 4)")
-                    if (!isFiscalRoleValid) add("Função (mín. 4)")
-                    if (!isFiscalContactValid) add("E-mail/Contato (mín. 4)")
-                    if (!isSignatureValid) add("Assinatura digital")
-                }
-
-                val isFormValid = missingRequirements.isEmpty()
-
-                Surface(
-                    color = Color.White,
-                    shadowElevation = 8.dp,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                        if (isFinalized) {
-                            val isSynced = order.isSyncedWithServer
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isSynced) Color(0xFFD1FAE5) else Color(0xFFFEF3C7)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = if (isSynced) Icons.Default.CloudDone else Icons.Default.CloudUpload,
-                                        contentDescription = null,
-                                        tint = if (isSynced) Color(0xFF059669) else Color(0xFFD97706),
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = if (isSynced) "FINALIZADO E ENVIADO AO SERVIDOR" else "SALVO NO APARELHO • AGUARDANDO INTERNET",
-                                        fontWeight = FontWeight.Black,
-                                        fontSize = 11.sp,
-                                        color = if (isSynced) Color(0xFF065F46) else Color(0xFF92400E)
-                                    )
-                                }
-                            }
-                        } else {
-                            if (missingRequirements.isNotEmpty()) {
-                                Text(
-                                    text = "Para finalizar, preencha: ${missingRequirements.joinToString(" • ")}",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFFB45309),
-                                    modifier = Modifier.padding(bottom = 8.dp)
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    if (isRecordingReportAudio) {
-                                        voiceTranscriber.stop()
-                                    }
-                                    viewModel.finalizeOrder(context, signaturePaths)
-                                },
-                                enabled = isFormValid && !uiState.isFinalizing,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (isFormValid) Color(0xFF059669) else Color(0xFFCBD5E1),
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                if (uiState.isFinalizing) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        color = Color.White,
-                                        strokeWidth = 2.dp
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("FINALIZANDO E GRAVANDO...", fontWeight = FontWeight.Black, fontSize = 12.sp)
-                                } else {
-                                    Icon(imageVector = Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "FINALIZAR ATENDIMENTO",
-                                        fontWeight = FontWeight.Black,
-                                        fontSize = 12.sp,
-                                        letterSpacing = 0.5.sp
-                                    )
-                                }
-                            }
-
-                            if (!isFormValid) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                val pendingList = buildList {
-                                    if (uiState.fiscalName.trim().isBlank()) add("Nome")
-                                    if (uiState.fiscalDoc.trim().isBlank()) add("Matrícula/CPF")
-                                    if (signaturePaths.isEmpty() && order.clientSignaturePath.isNullOrBlank()) add("Assinatura")
-                                    if (uiState.completedCount == 0) add("Atender ≥1 máquina")
-                                }.joinToString(", ")
-
-                                Text(
-                                    text = "Pendente para liberar finalização: $pendingList",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFFDC2626)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        containerColor = Color(0xFFF8FAFC)
     ) { paddingValues ->
         val order = uiState.order
 
@@ -1543,6 +1417,141 @@ fun OrderDetailScreen(
                                                 )
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SEÇÃO FINAL ESTÁTICA (APÓS ASSINATURA DO CLIENTE): Avisos de Pendência e Botão de Finalização
+                item(key = "finalization_footer_section") {
+                    val isFinalized = order.status == "finalizada" || order.status == "pre_finalizada"
+                    val isPreventiveOrder = order.type.contains("PREVENTIVA", ignoreCase = true) ||
+                        order.id.startsWith("PREV_")
+                    val requiresChecklist = isPreventiveOrder || uiState.totalCount > 0
+
+                    val minFiscalChars = 4
+                    val isFiscalNameValid = uiState.fiscalName.trim().length >= minFiscalChars
+                    val isFiscalDocValid = uiState.fiscalDoc.trim().length >= minFiscalChars
+                    val isFiscalRoleValid = !isPreventiveOrder || uiState.fiscalRole.trim().length >= minFiscalChars
+                    val isFiscalContactValid = !isPreventiveOrder || uiState.fiscalContact.trim().length >= minFiscalChars
+                    val isSignatureValid = signaturePaths.isNotEmpty() || !order.clientSignaturePath.isNullOrBlank()
+                    val isChecklistValid = !requiresChecklist || uiState.completedCount > 0
+
+                    val missingRequirements = buildList {
+                        if (!isChecklistValid) add("Ao menos 1 máquina")
+                        if (!isFiscalNameValid) add("Nome do fiscal (mín. 4)")
+                        if (!isFiscalDocValid) add("Matrícula/CPF (mín. 4)")
+                        if (!isFiscalRoleValid) add("Função (mín. 4)")
+                        if (!isFiscalContactValid) add("E-mail/Contato (mín. 4)")
+                        if (!isSignatureValid) add("Assinatura digital")
+                    }
+
+                    val isFormValid = missingRequirements.isEmpty()
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                            .navigationBarsPadding(),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            if (isFinalized) {
+                                val isSynced = order.isSyncedWithServer
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isSynced) Color(0xFFD1FAE5) else Color(0xFFFEF3C7)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = if (isSynced) Icons.Default.CloudDone else Icons.Default.CloudUpload,
+                                            contentDescription = null,
+                                            tint = if (isSynced) Color(0xFF059669) else Color(0xFFD97706),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = if (isSynced) "FINALIZADO E ENVIADO AO SERVIDOR" else "SALVO NO APARELHO • AGUARDANDO INTERNET",
+                                            fontWeight = FontWeight.Black,
+                                            fontSize = 11.sp,
+                                            color = if (isSynced) Color(0xFF065F46) else Color(0xFF92400E)
+                                        )
+                                    }
+                                }
+                            } else {
+                                if (missingRequirements.isNotEmpty()) {
+                                    Text(
+                                        text = "Para finalizar, preencha: ${missingRequirements.joinToString(" • ")}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFFB45309),
+                                        modifier = Modifier.padding(bottom = 10.dp)
+                                    )
+                                }
+
+                                Button(
+                                    onClick = {
+                                        if (isRecordingReportAudio) {
+                                            voiceTranscriber.stop()
+                                        }
+                                        viewModel.finalizeOrder(context, signaturePaths)
+                                    },
+                                    enabled = isFormValid && !uiState.isFinalizing,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(50.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isFormValid) Color(0xFF059669) else Color(0xFFCBD5E1),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    if (uiState.isFinalizing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            color = Color.White,
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("FINALIZANDO E GRAVANDO...", fontWeight = FontWeight.Black, fontSize = 12.sp)
+                                    } else {
+                                        Icon(imageVector = Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "FINALIZAR ATENDIMENTO",
+                                            fontWeight = FontWeight.Black,
+                                            fontSize = 12.sp,
+                                            letterSpacing = 0.5.sp
+                                        )
+                                    }
+                                }
+
+                                if (!isFormValid) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    val pendingShortList = buildList {
+                                        if (!isFiscalNameValid) add("Nome")
+                                        if (!isFiscalDocValid) add("Matrícula/CPF")
+                                        if (!isFiscalRoleValid) add("Função")
+                                        if (!isFiscalContactValid) add("E-mail/Contato")
+                                        if (!isSignatureValid) add("Assinatura")
+                                        if (!isChecklistValid) add("Atender ≥1 máquina")
+                                    }.joinToString(", ")
+
+                                    if (pendingShortList.isNotBlank()) {
+                                        Text(
+                                            text = "Pendente para liberar finalização: $pendingShortList",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFFDC2626)
+                                        )
                                     }
                                 }
                             }

@@ -32,7 +32,7 @@ class PhotoCaptureManager(private val context: Context) {
         private const val CLEANUP_PREFS = "lefrio_media_cleanup_prefs"
         private const val KEY_LAST_CLEANUP_AT = "last_cleanup_at_ms"
         private const val CLEANUP_INTERVAL_MS = 24L * 60L * 60L * 1000L // 24 horas
-        private const val RETENTION_MS = 7L * 24L * 60L * 60L * 1000L   // 7 dias
+        private const val RETENTION_MS = 5L * 24L * 60L * 60L * 1000L   // 5 dias
 
         /**
          * Resolve o diretório seguro de imagens com fallback automático para armazenamento interno
@@ -44,7 +44,7 @@ class PhotoCaptureManager(private val context: Context) {
         }
 
         /**
-         * Remove fotos e assinaturas locais com mais de 7 dias pertencentes a atendimentos já sincronizados.
+         * Remove fotos e assinaturas locais com mais de 5 dias pertencentes a atendimentos já sincronizados.
          * Nunca remove nenhum arquivo vinculado a ordens não sincronizadas, checklists pendentes ou itens na fila sync_queue.
          */
         suspend fun cleanupOldSyncedMediaIfDue(context: Context, force: Boolean = false): Int = withContext(Dispatchers.IO) {

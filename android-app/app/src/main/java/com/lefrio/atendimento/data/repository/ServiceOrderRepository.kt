@@ -14,6 +14,7 @@ import com.lefrio.atendimento.data.local.entity.SyncQueueEntity
 import com.lefrio.atendimento.data.local.entity.TechNotificationEntity
 import com.lefrio.atendimento.data.local.entity.isRemovalRequested
 import com.lefrio.atendimento.data.sync.SyncWorker
+import com.lefrio.atendimento.util.DateTimeUtils
 import com.lefrio.atendimento.util.NetworkMonitor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -110,21 +111,94 @@ class ServiceOrderRepository(private val context: Context) {
         checklistDao.getChecklistForOrderFlow(orderId)
 
     /**
-     * Sincroniza o Roteiro do Dia do Técnico (Pull Controlado com Mutex, Cooldown de 3 min e Recorte Temporal).
-     * 1. Consulta apenas a data atual no Firestore; se não houver preventivas hoje, consulta somente o(s) mês(es) da janela de 7 dias.
-     * 2. Nunca baixa histórico antigo com fotos Base64 de meses anteriores.
-     * 3. Reaproveita cache local de equipamentos já carregados no Room (salvo em forceRefresh manual).
+     * Retorna o timestamp (ms) da última sincronização completa da janela offline de 5 dias.
+     */
+    fun getLastOfflineCacheSyncTimestamp(): Long {
+        return extrasPrefs.getLong("last_offline_5day_sync_at", 0L)
+    }
+
+    /**
+     * Remove da memória local (Room + SharedPreferences) apenas registros já sincronizados
+     * cuja data planejada ultrapassou o prazo máximo de 5 dias anteriores a hoje.
+     *
+     * REGRA DE SEGURANÇA OFFLINE:
+     * - NUNCA remove atendimentos dentro dos últimos 5 dias (hoje até hoje - 5 dias).
+     * - NUNCA remove atendimentos com alterações locais pendentes de envio ou tarefas na fila/quarentena.
+     * - NUNCA remove O.S. corretivas que ainda estejam em aberto/em andamento.
+     */
+    suspend fun pruneExpiredOfflineCache(
+        todayDate: String = DateTimeUtils.getTodayIsoDate()
+    ): Int = withContext(Dispatchers.IO) {
+        val minRetentionDate = DateTimeUtils.getMinOfflineRetentionDate(todayDate)
+        val pendingTasks = try {
+            syncDao.getAllUnfinishedTasks()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val protectedOrderIds = mutableSetOf<String>()
+        for (task in pendingTasks) {
+            protectedOrderIds.add(task.referenceId)
+            try {
+                val p = JSONObject(task.payloadJson)
+                val oid = p.optString("orderId", "")
+                if (oid.isNotBlank()) protectedOrderIds.add(oid)
+            } catch (_: Exception) {}
+        }
+
+        val allLocalOrders = orderDao.getAllOrders()
+        var removedCount = 0
+        val editor = extrasPrefs.edit()
+        var prefsDirty = false
+
+        for (localOrder in allLocalOrders) {
+            val hasPendingSync = !localOrder.isSyncedWithServer || localOrder.id in protectedOrderIds
+            if (hasPendingSync) continue
+
+            val pDate = localOrder.plannedDate.trim().take(10)
+            if (!DateTimeUtils.isIsoDate(pDate) || pDate >= minRetentionDate) continue
+
+            val isPrevOrder = localOrder.id.startsWith("PREV_") || localOrder.type.contains("PREVENTIVA", ignoreCase = true)
+            val isActiveOpenOs = !isPrevOrder && (localOrder.status == "aberta" || localOrder.status == "em_andamento")
+            if (isActiveOpenOs) continue
+
+            checklistDao.deleteChecklistsForOrder(localOrder.id)
+            orderDao.deleteOrderById(localOrder.id)
+            editor.remove("fiscal_role_${localOrder.id}")
+            editor.remove("fiscal_contact_${localOrder.id}")
+            editor.remove("other_photos_${localOrder.id}")
+            editor.remove("os_form_details_${localOrder.id}")
+            prefsDirty = true
+            removedCount++
+        }
+
+        if (prefsDirty) {
+            editor.apply()
+        }
+
+        if (removedCount > 0) {
+            Log.d(TAG, "Limpeza automática da memória offline (prazo > ${DateTimeUtils.OFFLINE_RETENTION_DAYS} dias, corte < $minRetentionDate): $removedCount registro(s) expirado(s) removido(s).")
+        }
+        removedCount
+    }
+
+    /**
+     * Sincroniza o Roteiro do Técnico e mantém cache offline confiável dos últimos 5 dias (hoje até hoje - 5 dias).
+     * 1. Consulta via whereIn apenas as 6 datas da janela segura [hoje .. hoje-5], mantendo todos os endereços e checklists salvos no Room.
+     * 2. Permite que o técnico selecione qualquer data dos últimos 5 dias no calendário e realize o atendimento 100% offline.
+     * 3. Remove automaticamente registros sincronizados com mais de 5 dias (nunca apagando trabalhos pendentes de sincronização).
+     * 4. Reaproveita cache local de equipamentos já carregados no Room (salvo em forceRefresh manual).
      */
     suspend fun syncDailyItinerary(
         technicianName: String,
         technicianId: String,
-        targetDate: String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()),
+        targetDate: String = DateTimeUtils.getTodayIsoDate(),
         forceRefresh: Boolean = false
     ): Int = withContext(Dispatchers.IO) {
-        // 0. Remove limpa e definitivamente qualquer registro de teste/seed antigo ou inválido do aparelho
+        // 0. Remove registros de teste/seed inválidos e limpa dados sincronizados expirados (> 5 dias)
         orderDao.deleteInvalidAndFakeOrders()
         orderDao.deleteFakeSeedOrders()
         checklistDao.deleteFakeSeedChecklists()
+        pruneExpiredOfflineCache(targetDate)
 
         val rawTechName = technicianName.trim()
         val rawTechId = technicianId.trim()
@@ -190,8 +264,8 @@ class ServiceOrderRepository(private val context: Context) {
                 withTimeout(10_000L) { FirebaseConfig.ensureAuthenticated() }
                 val firestore = FirebaseConfig.getFirestore()
 
-                val minPastDate = subtractDays(targetDate, 7)
-                val prevMonth = if (minPastDate.length >= 7) minPastDate.substring(0, 7) else currentMonth
+                val retentionDates = DateTimeUtils.getOfflineRetentionDates(targetDate)
+                val minPastDate = retentionDates.last()
 
                 val isEligibleTechDoc: (com.google.firebase.firestore.DocumentSnapshot) -> Boolean = { doc ->
                     val pDate = (doc.getString("plannedDate") ?: "").trim().take(10)
@@ -201,78 +275,62 @@ class ServiceOrderRepository(private val context: Context) {
                     val isMyTech = matchesTechResilient(t1, normTechName, normTechId) ||
                                    matchesTechResilient(t2, normTechName, normTechId)
 
-                    isMyTech && isIsoDate(pDate) && pDate <= targetDate && pDate >= minPastDate
+                    isMyTech && DateTimeUtils.isIsoDate(pDate) && pDate <= targetDate && pDate >= minPastDate
                 }
 
-                // A) Primeiro busca SOMENTE a data atual (targetDate) — consulta minúscula e sem fotos históricas
+                // A) Busca TODA a janela segura dos últimos 5 dias [hoje .. hoje-5] em 1 única consulta indexada (whereIn)
+                //    para garantir histórico offline completo e confiável no aparelho sem baixar meses inteiros.
                 val candidateDocsMap = LinkedHashMap<String, com.google.firebase.firestore.DocumentSnapshot>()
-                val querySuccessCount = java.util.concurrent.atomic.AtomicInteger(0)
+                var fullWindowSucceeded = false
                 try {
-                    val todayDocs = withTimeout(12_000L) {
+                    val windowDocs = withTimeout(15_000L) {
                         firestore.collection("maintenanceRecords")
-                            .whereEqualTo("plannedDate", targetDate)
+                            .whereIn("plannedDate", retentionDates)
                             .get(Source.SERVER).await().documents
                     }
-                    querySuccessCount.incrementAndGet()
-                    for (d in todayDocs) {
+                    for (d in windowDocs) {
                         candidateDocsMap[d.id] = d
                     }
+                    fullWindowSucceeded = true
                 } catch (e: Exception) {
-                    Log.w(TAG, "Falha ao buscar preventivas de hoje no servidor: ${e.message}")
-                }
-
-                // Somente se NÃO houver preventivas agendadas para hoje, busca a janela dos últimos 7 dias via mês vigente/anterior
-                if (candidateDocsMap.values.none(isEligibleTechDoc)) {
-                    try {
-                        val monthsToCheck = listOf(currentMonth, prevMonth).distinct()
-                        for (m in monthsToCheck) {
-                            val monthSnap = withTimeout(12_000L) {
-                                firestore.collection("maintenanceRecords")
-                                    .whereEqualTo("month", m)
-                                    .get(Source.SERVER).await()
+                    Log.w(TAG, "Consulta whereIn dos últimos 5 dias em maintenanceRecords falhou, tentando por data individual: ${e.message}")
+                    val perDateSuccess = java.util.concurrent.atomic.AtomicInteger(0)
+                    coroutineScope {
+                        retentionDates.map { isoDay ->
+                            async {
+                                try {
+                                    val dayDocs = withTimeout(12_000L) {
+                                        firestore.collection("maintenanceRecords")
+                                            .whereEqualTo("plannedDate", isoDay)
+                                            .get(Source.SERVER).await().documents
+                                    }
+                                    perDateSuccess.incrementAndGet()
+                                    dayDocs
+                                } catch (dayErr: Exception) {
+                                    Log.w(TAG, "Falha ao buscar preventivas do dia $isoDay: ${dayErr.message}")
+                                    emptyList()
+                                }
                             }
-                            querySuccessCount.incrementAndGet()
-                            for (d in monthSnap.documents) {
+                        }.awaitAll().forEach { docs ->
+                            for (d in docs) {
                                 candidateDocsMap[d.id] = d
                             }
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Consulta da janela de 7 dias em maintenanceRecords falhou: ${e.message}")
                     }
+                    // Só autoriza reconciliação de exclusão se TODAS as 6 datas responderam sem erro
+                    fullWindowSucceeded = (perDateSuccess.get() == retentionDates.size)
                 }
 
-                if (querySuccessCount.get() > 0) {
+                if (fullWindowSucceeded) {
                     preventiveServerQuerySucceeded = true
                 }
 
-            // Filtra estritamente documentos do técnico com data válida entre (hoje - 7 dias) e hoje (NUNCA datas futuras)
-            val techEligibleDocs = candidateDocsMap.values.filter(isEligibleTechDoc)
-
-            // Regra de exibição:
-            // 1. Se houver manutenção preventiva agendada para a data atual (targetDate), exibe SOMENTE a data atual.
-            // 2. Caso contrário, exibe SOMENTE a última data agendada para este técnico nos últimos 7 dias.
-            // 3. Nunca exibe endereços com data futura (ex: dia 23/11 quando ainda é dia 22/11).
-            val eligibleDatesDesc = techEligibleDocs
-                .map { (it.getString("plannedDate") ?: "").trim().take(10) }
-                .distinct()
-                .sortedDescending()
-
-            val activePreventiveDate: String? = when {
-                eligibleDatesDesc.contains(targetDate) -> targetDate
-                else -> eligibleDatesDesc.firstOrNull { it < targetDate && it >= minPastDate }
-            }
-
-            val matchedDocs = if (activePreventiveDate != null) {
-                techEligibleDocs.filter { doc ->
-                    val pDate = (doc.getString("plannedDate") ?: "").trim().take(10)
-                    pDate == activePreventiveDate
-                }
-            } else {
-                emptyList()
-            }
+            // Mantém TODOS os documentos elegíveis do técnico na janela de 5 dias [hoje-5 .. hoje] (NUNCA datas futuras)
+            // para que fiquem armazenados no banco local Room e disponíveis 100% offline via calendário!
+            val matchedDocs = candidateDocsMap.values.filter(isEligibleTechDoc)
             val matchedAddressIds = matchedDocs.mapNotNull { it.getString("addressId")?.trim()?.takeIf { id -> id.isNotBlank() } }.toSet()
 
-            Log.d(TAG, "Preventivas da rota ativa para $normTechName (alvo=$targetDate, efetiva=${activePreventiveDate ?: "nenhuma"}, janela=$minPastDate..$targetDate): ${matchedDocs.size}")
+            Log.d(TAG, "Preventivas armazenadas na janela offline de 5 dias para $normTechName ($minPastDate..$targetDate): ${matchedDocs.size}")
 
             // Busca em PARALELO apenas os endereços que não possuem dados embutidos suficientes
             val addressMap = java.util.concurrent.ConcurrentHashMap<String, com.google.firebase.firestore.DocumentSnapshot>()
@@ -606,9 +664,9 @@ class ServiceOrderRepository(private val context: Context) {
                             add(async { runOsQuery(firestore.collection("serviceOrders").whereEqualTo("technician2", techNameVal)) })
                             add(async { runOsQuery(firestore.collection("serviceOrders").whereEqualTo("technicianId", techNameVal)) })
                         }
-                        // 3. O.S. agendadas para hoje (consulta pequena — cobre qualquer diferença de caixa/campo)
+                        // 3. O.S. agendadas na janela de 5 dias (consulta enxuta — cobre qualquer diferença de caixa/campo)
                         add(async {
-                            runOsQuery(firestore.collection("serviceOrders").whereEqualTo("plannedDate", targetDate))
+                            runOsQuery(firestore.collection("serviceOrders").whereIn("plannedDate", retentionDates))
                         })
                         // 4. O.S. abertas/em andamento no sistema (garante exibição mesmo sem plannedDate preenchida)
                         add(async {
@@ -662,14 +720,13 @@ class ServiceOrderRepository(private val context: Context) {
                     val rawPlannedDate = (doc.getString("plannedDate") ?: "").trim().take(10)
                     val pDate = rawPlannedDate.ifBlank { (doc.getString("openedAt") ?: "").trim().take(10) }
 
-                    // Nunca exibe O.S. agendadas para datas futuras; O.S. abertas/em andamento sempre aparecem
+                    // Nunca exibe O.S. agendadas para datas futuras; O.S. abertas/em andamento ou dentro dos últimos 5 dias permanecem salvas
                     val isFutureDate = isIsoDate(rawPlannedDate) && rawPlannedDate > targetDate
                     val isActiveOpen = effectiveStatus == "aberta" || effectiveStatus == "em_andamento"
                     val matchesDate = !isFutureDate && (
                         isActiveOpen ||
                             pDate.isBlank() ||
-                            pDate >= minPastDate ||
-                            pDate.startsWith(currentMonth)
+                            pDate >= minPastDate
                         )
 
                     if (matchesTech && matchesDate) {
@@ -925,27 +982,14 @@ class ServiceOrderRepository(private val context: Context) {
                                 }
                             }
 
-                            val apiMinPastDate = subtractDays(targetDate, 7)
-                            val eligibleApiRecords = mutableListOf<JSONObject>()
+                            val apiMinPastDate = DateTimeUtils.getMinOfflineRetentionDate(targetDate)
+                            val filteredApiRecords = mutableListOf<JSONObject>()
                             for (i in 0 until recordsArr.length()) {
                                 val rec = recordsArr.getJSONObject(i)
                                 val rDate = rec.optString("plannedDate", "").trim().take(10)
                                 if (isIsoDate(rDate) && rDate <= targetDate && rDate >= apiMinPastDate) {
-                                    eligibleApiRecords.add(rec)
+                                    filteredApiRecords.add(rec)
                                 }
-                            }
-                            val apiDatesDesc = eligibleApiRecords
-                                .map { it.optString("plannedDate", "").trim().take(10) }
-                                .distinct()
-                                .sortedDescending()
-                            val apiActiveDate = when {
-                                apiDatesDesc.contains(targetDate) -> targetDate
-                                else -> apiDatesDesc.firstOrNull { it < targetDate && it >= apiMinPastDate }
-                            }
-                            val filteredApiRecords = if (apiActiveDate != null) {
-                                eligibleApiRecords.filter { it.optString("plannedDate", "").trim().take(10) == apiActiveDate }
-                            } else {
-                                emptyList()
                             }
 
                             for (rec in filteredApiRecords) {
@@ -1349,8 +1393,10 @@ class ServiceOrderRepository(private val context: Context) {
         }
 
             if (preventiveServerQuerySucceeded && osServerQuerySucceeded) {
-                lastItinerarySyncAt = System.currentTimeMillis()
+                val nowMs = System.currentTimeMillis()
+                lastItinerarySyncAt = nowMs
                 lastItinerarySyncKey = syncKey
+                extrasPrefs.edit().putLong("last_offline_5day_sync_at", nowMs).apply()
             }
 
             return@withLock ordersToSave.size
@@ -2410,30 +2456,13 @@ class ServiceOrderRepository(private val context: Context) {
                 val firestore = FirebaseConfig.getFirestore()
                 val normTechName = technicianName.trim().uppercase()
                 val normTechId = technicianId.trim().uppercase()
-                val currentMonth = if (date.length >= 7) date.substring(0, 7) else "2026-11"
-                val minPastDate = subtractDays(date, 7)
+                val retentionDates = DateTimeUtils.getOfflineRetentionDates(date)
+                val minPastDate = retentionDates.last()
 
-                val docs = mutableListOf<com.google.firebase.firestore.DocumentSnapshot>()
-                val byDate = withTimeout(10_000L) {
+                val docs = withTimeout(12_000L) {
                     firestore.collection("maintenanceRecords")
-                        .whereEqualTo("plannedDate", date)
+                        .whereIn("plannedDate", retentionDates)
                         .get().await().documents
-                }
-                docs.addAll(byDate)
-
-                val hasTechDocToday = docs.any { doc ->
-                    val t1 = (doc.getString("technician1") ?: "").trim().uppercase()
-                    val t2 = (doc.getString("technician2") ?: "").trim().uppercase()
-                    matchesTechResilient(t1, normTechName, normTechId) || matchesTechResilient(t2, normTechName, normTechId)
-                }
-
-                if (!hasTechDocToday) {
-                    val byMonth = withTimeout(10_000L) {
-                        firestore.collection("maintenanceRecords")
-                            .whereEqualTo("month", currentMonth)
-                            .get().await().documents
-                    }
-                    docs.addAll(byMonth)
                 }
 
                 for (doc in docs) {
@@ -2443,7 +2472,7 @@ class ServiceOrderRepository(private val context: Context) {
                         continue
                     }
                     val pDate = (doc.getString("plannedDate") ?: "").trim().take(10)
-                    if (!isIsoDate(pDate) || pDate > date || pDate < minPastDate) {
+                    if (!DateTimeUtils.isIsoDate(pDate) || pDate > date || pDate < minPastDate) {
                         continue
                     }
                     val addrId = (doc.getString("addressId") ?: "").trim()

@@ -2194,15 +2194,19 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       }
       
       let statusText = '';
+      const effectiveTimestamp =
+        found?.checkedAt ||
+        record.completionDate ||
+        record.clientSignatureDate ||
+        record.executionDate;
       const itemDate =
-        (found?.checkedAt ? formatDateFlexible(found.checkedAt, 'dd/MM/yyyy') : '') ||
-        (record.executionDate ? formatDateFlexible(record.executionDate, 'dd/MM/yyyy') : '') ||
+        (effectiveTimestamp ? formatDateFlexible(effectiveTimestamp, 'dd/MM/yyyy') : '') ||
         format(new Date(), 'dd/MM/yyyy');
 
-      if (isChecked && !isSkipped) {
+      if (isChecked && !isSkipped && !found?.requestedRemoval) {
         let timeText = '';
-        if (found?.checkedAt) {
-          const formattedTime = formatDateFlexible(found.checkedAt, 'HH:mm');
+        if (effectiveTimestamp && (effectiveTimestamp.includes('T') || effectiveTimestamp.includes(':'))) {
+          const formattedTime = formatDateFlexible(effectiveTimestamp, 'HH:mm');
           if (formattedTime) {
             timeText = ' ' + formattedTime;
           }
@@ -2219,7 +2223,7 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       worksheet.mergeCells(`I${currentRowNum}:K${currentRowNum}`);
       worksheet.mergeCells(`M${currentRowNum}:N${currentRowNum}`);
 
-      worksheet.getCell(`B${currentRowNum}`).value = index + 1;
+      worksheet.getCell(`B${currentRowNum}`).value = String(index + 1).padStart(2, '0');
       worksheet.getCell(`C${currentRowNum}`).value = (eq.sector || '-').toUpperCase();
       worksheet.getCell(`F${currentRowNum}`).value = (eq.name || '-').toUpperCase();
       worksheet.getCell(`G${currentRowNum}`).value = (eq.brand || '-').toUpperCase();
@@ -2955,14 +2959,19 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
       }
 
       let statusText = '';
-      const itemDate = found?.checkedAt 
-        ? formatDateSafe(found.checkedAt, 'dd/MM/yyyy') 
-        : (record.executionDate ? formatDateSafe(record.executionDate, 'dd/MM/yyyy') : format(new Date(), 'dd/MM/yyyy'));
+      const effectiveTimestamp =
+        found?.checkedAt ||
+        record.completionDate ||
+        record.clientSignatureDate ||
+        record.executionDate;
+      const itemDate = effectiveTimestamp
+        ? formatDateSafe(effectiveTimestamp, 'dd/MM/yyyy')
+        : format(new Date(), 'dd/MM/yyyy');
 
-      if (isChecked && !isSkipped) {
+      if (isChecked && !isSkipped && !found?.requestedRemoval) {
         let timeText = '';
-        if (found?.checkedAt) {
-          const formattedTime = formatDateSafe(found.checkedAt, 'HH:mm');
+        if (effectiveTimestamp && (effectiveTimestamp.includes('T') || effectiveTimestamp.includes(':'))) {
+          const formattedTime = formatDateSafe(effectiveTimestamp, 'HH:mm');
           if (formattedTime) {
             timeText = ' ' + formattedTime;
           }
@@ -2991,7 +3000,7 @@ function AddressDetails({ addressId, addresses, clients, equipments, loadingEqui
             new TableCell({
               width: { size: 6, type: WidthType.PERCENTAGE },
               verticalAlign: VerticalAlign.CENTER,
-              children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(index + 1), size: 15, font: "Arial" })] })],
+              children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: String(index + 1).padStart(2, '0'), size: 15, font: "Arial" })] })],
             }),
             new TableCell({
               width: { size: 26, type: WidthType.PERCENTAGE },

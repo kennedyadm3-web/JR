@@ -45,8 +45,12 @@ class LeFrioApplication : Application() {
         // 6. Inicia escuta silenciosa de teste de conexão (ping/pong em tempo real) para o técnico logado
         ConnectionTelemetryManager.startForCurrentTechnician(this)
 
-        // 7. Rotina leve de higiene de disco em background (limpa mídia já sincronizada há mais de 7 dias, no máx. 1x/24h)
+        // 7. Rotina leve de higiene de memória local em background (remove registros e mídias sincronizadas com mais de 5 dias)
         appScope.launch {
+            try {
+                com.lefrio.atendimento.data.repository.ServiceOrderRepository(this@LeFrioApplication)
+                    .pruneExpiredOfflineCache()
+            } catch (_: Exception) {}
             PhotoCaptureManager.cleanupOldSyncedMediaIfDue(this@LeFrioApplication)
         }
     }

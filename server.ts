@@ -57,7 +57,6 @@ process.env.GCLOUD_PROJECT = projectId;
 const SERVER_TIMESTAMP = "__SERVER_TIMESTAMP__";
 
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import admin from "firebase-admin";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 
@@ -82,10 +81,20 @@ import {
 
 setLogLevel('error');
 
-// 2. Initialize Admin with explicit project ID
-const firebaseApp = admin.initializeApp({
-  projectId: projectId
+// Proteção contra quedas inesperadas por rejeições assíncronas em segundo plano (ex: timeouts do Firebase)
+process.on("unhandledRejection", (reason: any) => {
+  console.error("[Server] Unhandled promise rejection:", reason?.message || reason);
 });
+process.on("uncaughtException", (err: any) => {
+  console.error("[Server] Uncaught exception:", err?.message || err);
+});
+
+// 2. Initialize Admin with explicit project ID
+const firebaseApp = admin.apps.length > 0
+  ? admin.app()
+  : admin.initializeApp({
+      projectId: projectId
+    });
 
 // 3. Initialize Firestore Admin
 const dbAdmin = getAdminFirestore(firebaseApp, firestoreDatabaseId);
@@ -133,9 +142,8 @@ function withTimeout<T>(promise: Promise<T>, ms: number = 2000): Promise<T> {
       reject(new Error(`Timeout of ${ms}ms exceeded`));
     }, ms);
   });
-  return Promise.race([promise, timeoutPromise]).then((result) => {
+  return Promise.race([promise, timeoutPromise]).finally(() => {
     clearTimeout(timeoutId);
-    return result;
   });
 }
 
@@ -302,7 +310,12 @@ async function robustGetDoc(col: string, id: string) {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
+
+  // Healthcheck imediato para Cloud Run / proxy
+  app.get("/healthz", (_req, res) => {
+    res.status(200).json({ ok: true, status: "healthy" });
+  });
 
   // Start ensuring admin user in the background to prevent startup block on Cloud Run
   ensureAdminUser().catch((err) => {
@@ -3039,8 +3052,9 @@ async function startServer() {
     }
   });
 
-  // Vite middleware for development
+  // Vite middleware for development (lazy-loaded only outside production)
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",

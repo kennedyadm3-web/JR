@@ -8,12 +8,10 @@ import com.lefrio.atendimento.data.local.entity.ServiceOrderEntity
 import com.lefrio.atendimento.data.repository.ServiceOrderRepository
 import com.lefrio.atendimento.data.sync.FirebaseSyncManager
 import com.lefrio.atendimento.data.sync.SyncWorker
+import com.lefrio.atendimento.util.DateTimeUtils
 import com.lefrio.atendimento.util.NetworkMonitor
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 data class DashboardUiState(
     val orders: List<ServiceOrderEntity> = emptyList(),
@@ -33,14 +31,36 @@ data class DashboardUiState(
     val isLoading: Boolean = false,
     val isSyncing: Boolean = false,
     val syncMessage: String? = null,
-    val selectedDate: String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()),
-    val effectiveRouteDate: String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+    val todayDate: String = DateTimeUtils.getTodayIsoDate(),
+    val minRetentionDate: String = DateTimeUtils.getMinOfflineRetentionDate(),
+    val selectedDate: String = DateTimeUtils.getTodayIsoDate(),
+    val effectiveRouteDate: String = DateTimeUtils.getTodayIsoDate(),
+    val isCustomDateSelected: Boolean = false,
+    val isSelectedDateOutOfRetentionWindow: Boolean = false,
+    val isSelectedDateFuture: Boolean = false,
+    val offlineDatesCountMap: Map<String, Int> = emptyMap(),
+    val offlinePendingCountByDate: Map<String, Int> = emptyMap(),
+    val lastOfflineCacheSyncAt: Long = 0L
+)
+
+private data class FilteredDashboardResult(
+    val visibleOrders: List<ServiceOrderEntity>,
+    val effectiveRouteDate: String,
+    val todayDate: String,
+    val minRetentionDate: String,
+    val selectedDate: String,
+    val isCustomDateSelected: Boolean,
+    val isExpiredDate: Boolean,
+    val isFutureDate: Boolean,
+    val offlineDatesCountMap: Map<String, Int>,
+    val offlinePendingCountByDate: Map<String, Int>
 )
 
 /**
- * ViewModel do Painel de Roteiro (Modelo Híbrido Inteligente).
+ * ViewModel do Painel de Roteiro (Modelo Híbrido Inteligente com Histórico Offline de 5 Dias).
  * - Sem listeners contínuos em tempo real no Firestore (elimina loop de eco e consumo constante de 4G).
- * - Pull controlado na abertura do app, retorno estável de rede (via coordenador único) ou botão manual Atualizar.
+ * - Mantém localmente no Room todos os atendimentos da janela de 5 dias [hoje-5 .. hoje] para operação 100% offline.
+ * - Impõe estritamente o limite máximo de 5 dias anteriores na visualização pelo calendário.
  */
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -48,16 +68,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val networkMonitor = NetworkMonitor(application)
     private val db = AppDatabase.getInstance(application)
 
-    private val _uiState = MutableStateFlow(DashboardUiState())
+    private val _uiState = MutableStateFlow(
+        DashboardUiState(lastOfflineCacheSyncAt = repository.getLastOfflineCacheSyncTimestamp())
+    )
     val uiState: StateFlow<DashboardUiState> = _uiState.asStateFlow()
 
     private var currentTechName: String = ""
     private var currentTechId: String = ""
     private val selectedTechFlow = MutableStateFlow(Pair("", ""))
+    private val selectedDateFlow = MutableStateFlow<String?>(null)
 
     init {
         // Observa conectividade apenas para refletir status visual na barra superior.
-        // Toda a orquestração de reconexão fica centralizada no NetworkConnectivityMonitor (evita disparos duplicados).
         viewModelScope.launch {
             networkMonitor.isOnline.collect { online ->
                 _uiState.update { it.copy(isOnline = online) }
@@ -86,13 +108,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        // Observa Ordens e Atendimentos do banco local Room combinados com o técnico ativo
+        // Observa Ordens e Atendimentos do banco local Room combinados com o técnico ativo e a data escolhida no calendário
         viewModelScope.launch {
-            combine(repository.getAllOrders(), selectedTechFlow) { rawList, (techName, techId) ->
-                val todayDate = getTodayIsoDate()
-                filterOrdersForTechAndDate(rawList, techName, techId, todayDate)
-            }.collect { (list, effectiveDate, todayDate) ->
-                val prev = list.count { it.type.contains("PREVENTIVA", ignoreCase = true) }
+            combine(
+                repository.getAllOrders(),
+                selectedTechFlow,
+                selectedDateFlow
+            ) { rawList, (techName, techId), requestedDate ->
+                val todayDate = DateTimeUtils.getTodayIsoDate()
+                filterOrdersForTechAndDate(rawList, techName, techId, todayDate, requestedDate)
+            }.collect { result ->
+                val list = result.visibleOrders
+                val prev = list.count { it.type.contains("PREVENTIVA", ignoreCase = true) || it.id.startsWith("PREV_") }
                 val corr = list.count { it.type.contains("ORDEM", ignoreCase = true) || it.type.contains("CORRETIVA", ignoreCase = true) }
                 val open = list.count { it.status == "aberta" }
                 val progress = list.count { it.status == "em_andamento" }
@@ -109,8 +136,16 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         openCount = open,
                         inProgressCount = progress,
                         completedCount = completed,
-                        selectedDate = todayDate,
-                        effectiveRouteDate = effectiveDate,
+                        todayDate = result.todayDate,
+                        minRetentionDate = result.minRetentionDate,
+                        selectedDate = result.selectedDate,
+                        effectiveRouteDate = result.effectiveRouteDate,
+                        isCustomDateSelected = result.isCustomDateSelected,
+                        isSelectedDateOutOfRetentionWindow = result.isExpiredDate,
+                        isSelectedDateFuture = result.isFutureDate,
+                        offlineDatesCountMap = result.offlineDatesCountMap,
+                        offlinePendingCountByDate = result.offlinePendingCountByDate,
+                        lastOfflineCacheSyncAt = repository.getLastOfflineCacheSyncTimestamp(),
                         isLoading = false
                     )
                 }
@@ -118,34 +153,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun getTodayIsoDate(): String {
-        return SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-    }
-
-    private fun isIsoDate(value: String): Boolean {
-        return value.length == 10 && value[4] == '-' && value[7] == '-'
-    }
-
-    private fun subtractDays(isoDate: String, days: Int): String {
-        return try {
-            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-            val parsed = sdf.parse(isoDate.take(10)) ?: Date()
-            val cal = java.util.Calendar.getInstance().apply {
-                time = parsed
-                add(java.util.Calendar.DAY_OF_YEAR, -days)
-            }
-            sdf.format(cal.time)
-        } catch (_: Exception) {
-            isoDate.take(10)
-        }
-    }
-
     private fun filterOrdersForTechAndDate(
         allOrders: List<ServiceOrderEntity>,
         rawTechName: String,
         rawTechId: String,
-        todayDate: String
-    ): Triple<List<ServiceOrderEntity>, String, String> {
+        todayDate: String,
+        requestedDateRaw: String?
+    ): FilteredDashboardResult {
         val techName = rawTechName.trim().uppercase()
         val techId = rawTechId.trim().uppercase()
         val techOrders = if (techName.isBlank() && techId.isBlank()) {
@@ -159,23 +173,85 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
 
-        val minPastDate = subtractDays(todayDate, 7)
+        val retentionDates = DateTimeUtils.getOfflineRetentionDates(todayDate)
+        val minPastDate = retentionDates.last()
 
+        // Contagem por data dentro da janela segura de 5 dias (para badges discretos no calendário offline)
+        val countsByDate = LinkedHashMap<String, Int>()
+        val pendingByDate = LinkedHashMap<String, Int>()
+        for (isoDay in retentionDates) {
+            val dayOrders = techOrders.filter { (it.plannedDate).trim().take(10) == isoDay }
+            countsByDate[isoDay] = dayOrders.size
+            pendingByDate[isoDay] = dayOrders.count { it.status != "finalizada" }
+        }
+
+        val selectedDate = requestedDateRaw?.trim()?.take(10)
+            ?.takeIf { DateTimeUtils.isIsoDate(it) }
+            ?: todayDate
+        val isCustomDate = requestedDateRaw != null && selectedDate != todayDate
+        val isExpiredDate = selectedDate < minPastDate
+        val isFutureDate = selectedDate > todayDate
+
+        // REGRA ESTRITA DE 5 DIAS:
+        // Se a data escolhida ultrapassar 5 dias anteriores a hoje (ou for futura), NUNCA exibe endereços.
+        if (isExpiredDate || isFutureDate) {
+            return FilteredDashboardResult(
+                visibleOrders = emptyList(),
+                effectiveRouteDate = selectedDate,
+                todayDate = todayDate,
+                minRetentionDate = minPastDate,
+                selectedDate = selectedDate,
+                isCustomDateSelected = true,
+                isExpiredDate = isExpiredDate,
+                isFutureDate = isFutureDate,
+                offlineDatesCountMap = countsByDate,
+                offlinePendingCountByDate = pendingByDate
+            )
+        }
+
+        // MODO DATA ANTERIOR ESCOLHIDA NO CALENDÁRIO (dentro da janela válida [hoje-5 .. hoje-1]):
+        // Exibe estritamente os endereços (preventivas e O.S.) salvos offline para aquela data escolhida.
+        if (isCustomDate) {
+            val dateOrders = techOrders.filter { o ->
+                val pDate = o.plannedDate.trim().take(10)
+                pDate == selectedDate
+            }.sortedWith(
+                compareBy<ServiceOrderEntity>(
+                    { it.status == "finalizada" },
+                    { !(it.id.startsWith("PREV_") || it.type.contains("PREVENTIVA", ignoreCase = true)) },
+                    { it.clientName.uppercase() }
+                )
+            )
+
+            return FilteredDashboardResult(
+                visibleOrders = dateOrders,
+                effectiveRouteDate = selectedDate,
+                todayDate = todayDate,
+                minRetentionDate = minPastDate,
+                selectedDate = selectedDate,
+                isCustomDateSelected = true,
+                isExpiredDate = false,
+                isFutureDate = false,
+                offlineDatesCountMap = countsByDate,
+                offlinePendingCountByDate = pendingByDate
+            )
+        }
+
+        // MODO PADRÃO (HOJE):
         // Separa preventivas e ordens de serviço corretivas
         val (preventives, nonPreventives) = techOrders.partition {
             it.id.startsWith("PREV_") || it.type.contains("PREVENTIVA", ignoreCase = true)
         }
 
-        // 1. Preventivas: NUNCA mostrar datas futuras (> todayDate).
-        // Se houver agendadas para hoje, exibe somente hoje; senão, exibe a última agendada nos últimos 7 dias.
+        // 1. Preventivas: NUNCA mostrar datas futuras (> todayDate) nem fora da janela de 5 dias (< minPastDate).
+        // Se houver agendadas para hoje, exibe hoje; senão, exibe a última data agendada dentro dos últimos 5 dias.
         val eligiblePreventives = preventives.filter { o ->
-            val pDate = (o.plannedDate ?: "").trim().take(10)
-            !o.isSyncedWithServer || (isIsoDate(pDate) && pDate <= todayDate && pDate >= minPastDate)
+            val pDate = o.plannedDate.trim().take(10)
+            DateTimeUtils.isIsoDate(pDate) && pDate <= todayDate && pDate >= minPastDate
         }
 
         val syncedDatesDesc = eligiblePreventives
-            .map { (it.plannedDate ?: "").trim().take(10) }
-            .filter { isIsoDate(it) && it <= todayDate && it >= minPastDate }
+            .map { it.plannedDate.trim().take(10) }
             .distinct()
             .sortedDescending()
 
@@ -185,42 +261,81 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         val visiblePreventives = eligiblePreventives.filter { o ->
-            if (!o.isSyncedWithServer) {
-                true
-            } else if (activePreventiveDate != null) {
-                (o.plannedDate ?: "").trim().take(10) == activePreventiveDate
+            val pDate = o.plannedDate.trim().take(10)
+            if (activePreventiveDate != null) {
+                pDate == activePreventiveDate
             } else {
                 false
             }
         }
 
-        // 2. Ordens de Serviço (corretivas): nunca exibir ordens com data futura (> todayDate)
+        // 2. Ordens de Serviço (corretivas):
+        // Exibe O.S. em aberto/em andamento (não futuras) + O.S. de hoje (finalizadas de dias anteriores ficam acessíveis no calendário).
         val visibleNonPreventives = nonPreventives.filter { o ->
-            val pDate = (o.plannedDate ?: "").trim().take(10)
-            !o.isSyncedWithServer || !isIsoDate(pDate) || pDate <= todayDate
+            val pDate = o.plannedDate.trim().take(10)
+            val isFuture = DateTimeUtils.isIsoDate(pDate) && pDate > todayDate
+            if (isFuture) return@filter false
+            val isActiveOpen = o.status == "aberta" || o.status == "em_andamento"
+            isActiveOpen || !o.isSyncedWithServer || pDate == todayDate || !DateTimeUtils.isIsoDate(pDate)
         }
 
         val combined = visiblePreventives + visibleNonPreventives
-        return Triple(combined, activePreventiveDate ?: todayDate, todayDate)
+        return FilteredDashboardResult(
+            visibleOrders = combined,
+            effectiveRouteDate = activePreventiveDate ?: todayDate,
+            todayDate = todayDate,
+            minRetentionDate = minPastDate,
+            selectedDate = todayDate,
+            isCustomDateSelected = false,
+            isExpiredDate = false,
+            isFutureDate = false,
+            offlineDatesCountMap = countsByDate,
+            offlinePendingCountByDate = pendingByDate
+        )
     }
 
     /**
-     * Inicializa o itinerário do dia para o técnico logado (respeitando cooldown de 3 minutos para economizar 4G).
+     * Seleciona uma data no calendário discreto (operação 100% offline-first a partir do Room).
+     * Se a data for mais antiga que 5 dias, a UI exibirá o aviso de expiração sem mostrar endereços.
+     */
+    fun selectDate(isoDate: String) {
+        val clean = isoDate.trim().take(10)
+        if (!DateTimeUtils.isIsoDate(clean)) return
+        val today = DateTimeUtils.getTodayIsoDate()
+        selectedDateFlow.value = if (clean == today) null else clean
+    }
+
+    /**
+     * Retorna imediatamente para o roteiro de hoje.
+     */
+    fun resetToToday() {
+        selectedDateFlow.value = null
+    }
+
+    /**
+     * Inicializa o itinerário e garante limpeza automática de registros expirados (> 5 dias)
+     * mesmo sem internet, preservando todos os atendimentos dos últimos 5 dias no aparelho.
      */
     fun loadItineraryForTechnician(techName: String, techId: String) {
         currentTechName = techName
         currentTechId = techId
         selectedTechFlow.value = Pair(techName, techId)
         viewModelScope.launch {
-            val todayDate = getTodayIsoDate()
-            _uiState.update { it.copy(isLoading = true, selectedDate = todayDate) }
+            val todayDate = DateTimeUtils.getTodayIsoDate()
+            _uiState.update { it.copy(isLoading = true, todayDate = todayDate) }
+            repository.pruneExpiredOfflineCache(todayDate)
             repository.syncDailyItinerary(
                 technicianName = techName,
                 technicianId = techId,
                 targetDate = todayDate,
                 forceRefresh = false
             )
-            _uiState.update { it.copy(isLoading = false) }
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    lastOfflineCacheSyncAt = repository.getLastOfflineCacheSyncTimestamp()
+                )
+            }
         }
     }
 
@@ -240,8 +355,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     /**
      * Sincronização manual (botão Atualizar / Enviar Agora):
-     * - Reativa eventuais tarefas em quarentena e ignora backoff.
-     * - Ignora cooldown de 3 minutos para puxar novos endereços e equipamentos atualizados do servidor.
+     * - Envia pendências locais (inclusive reativando quarentena).
+     * - Atualiza toda a janela offline de 5 dias [hoje-5 .. hoje] no Room.
      */
     fun forceSync() {
         viewModelScope.launch {
@@ -250,7 +365,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         isLoading = false,
                         isSyncing = false,
-                        syncMessage = "Sem internet estável no momento. Seus dados continuam salvos com segurança no aparelho e serão enviados automaticamente quando a conexão voltar."
+                        syncMessage = "Sem internet estável no momento. Os endereços dos últimos 5 dias continuam salvos com segurança no aparelho para atendimento offline."
                     )
                 }
                 return@launch
@@ -272,8 +387,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
             var foundCount = 0
             if (currentTechName.isNotBlank()) {
-                val todayDate = getTodayIsoDate()
-                _uiState.update { it.copy(selectedDate = todayDate) }
+                val todayDate = DateTimeUtils.getTodayIsoDate()
                 foundCount = repository.syncDailyItinerary(
                     technicianName = currentTechName,
                     technicianId = currentTechId,
@@ -298,11 +412,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val msg = when {
                 remainingQuarantined > 0 -> "$remainingQuarantined pendência(s) exigiu atenção no envio. Verifique sua conexão e toque em Reenviar."
                 remainingPending > 0 -> "Conexão instável: $syncedPending enviado(s), $remainingPending pendência(s) protegida(s) no aparelho para nova tentativa automática."
-                syncedPending > 0 -> "Sincronização concluída! $syncedPending pendência(s) enviada(s) ao servidor e $foundCount endereço(s) no roteiro."
-                foundCount > 0 -> "Roteiro atualizado! $foundCount endereço(s)/ordem(ns) disponível(is)."
-                else -> "Sincronização concluída: Servidor verificado, nenhum novo endereço pendente."
+                syncedPending > 0 -> "Sincronização concluída! $syncedPending pendência(s) enviada(s) e $foundCount atendimento(s) salvo(s) offline (últimos 5 dias)."
+                foundCount > 0 -> "Roteiro atualizado! $foundCount atendimento(s) dos últimos 5 dias salvo(s) na memória offline."
+                else -> "Sincronização concluída: Servidor verificado, nenhum atendimento encontrado nos últimos 5 dias."
             }
-            _uiState.update { it.copy(isLoading = false, isSyncing = false, syncMessage = msg) }
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isSyncing = false,
+                    syncMessage = msg,
+                    lastOfflineCacheSyncAt = repository.getLastOfflineCacheSyncTimestamp()
+                )
+            }
         }
     }
 
@@ -318,7 +439,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         return orders.filter { order ->
             val matchesFilter = when (filter) {
                 "TODAS" -> true
-                "PREVENTIVAS" -> order.type.contains("PREVENTIVA", ignoreCase = true)
+                "PREVENTIVAS" -> order.type.contains("PREVENTIVA", ignoreCase = true) || order.id.startsWith("PREV_")
                 "ORDENS" -> order.type.contains("ORDEM", ignoreCase = true) || order.type.contains("CORRETIVA", ignoreCase = true)
                 "aberta" -> order.status == "aberta" || order.status == "em_andamento"
                 "finalizada" -> order.status == "finalizada"

@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { Clock, User, ClipboardList, Loader2, Info, Search, Filter, RefreshCw, CheckCircle2, Wrench, ShieldCheck, MapPin, Box } from 'lucide-react';
 import { historyService, HistoryLogEntry } from '../services/historyService';
+import { dataService } from '../services/dataService';
 import { cn } from '../lib/utils';
 
 const ENTITY_LABELS: Record<string, string> = {
@@ -35,6 +36,7 @@ const ACTION_LABELS: Record<string, string> = {
   'Approve': 'Homologação',
   'Reject': 'Devolução',
   'Cancel': 'Cancelamento',
+  'Reopen': 'Reabertura',
   'Upsert': 'Gravação',
   'SyncMachinesCount': 'Sincronização de Máquinas'
 };
@@ -85,6 +87,7 @@ const IGNORED_FIELDS = new Set([
 
 export default function HistoryView() {
   const [logs, setLogs] = useState<HistoryLogEntry[]>([]);
+  const [resolvedOrderInfo, setResolvedOrderInfo] = useState<Record<string, { osNumber?: string; clientName?: string; addressStreet?: string }>>({});
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -97,7 +100,91 @@ export default function HistoryView() {
     setLoading(true);
     const data = await historyService.getLogs(150);
     setLogs(data);
+
+    // 1. Aproveita informações já presentes em outros logs do mesmo entityId (0 leituras extras)
+    const fromExistingLogs: Record<string, { osNumber?: string; clientName?: string; addressStreet?: string }> = {};
+    for (const entry of data) {
+      if (entry.entityType === 'ServiceOrder' && entry.entityId && entry.changes && typeof entry.changes === 'object') {
+        const osNum = entry.changes.osNumber ? String(entry.changes.osNumber).replace(/^#/, '').trim() : '';
+        if (osNum) {
+          fromExistingLogs[entry.entityId] = {
+            osNumber: osNum,
+            clientName: entry.changes.client || fromExistingLogs[entry.entityId]?.clientName,
+            addressStreet: entry.changes.address || fromExistingLogs[entry.entityId]?.addressStreet,
+          };
+        }
+      }
+    }
+
+    // 2. Para registros antigos de O.S. sem osNumber (ex.: Cancelamento/Reabertura legados), consulta apenas os IDs faltantes
+    const missingOrderIds = Array.from(
+      new Set(
+        data
+          .filter(
+            (entry) =>
+              entry.entityType === 'ServiceOrder' &&
+              Boolean(entry.entityId) &&
+              !(entry.changes && typeof entry.changes === 'object' && entry.changes.osNumber) &&
+              !fromExistingLogs[entry.entityId]
+          )
+          .map((entry) => entry.entityId)
+      )
+    );
+
+    if (missingOrderIds.length > 0) {
+      const fetched = await dataService.getServiceOrderSummariesByIds(missingOrderIds);
+      setResolvedOrderInfo({ ...fromExistingLogs, ...fetched });
+    } else {
+      setResolvedOrderInfo(fromExistingLogs);
+    }
+
     setLoading(false);
+  };
+
+  const formatChanges = (log: HistoryLogEntry) => {
+    const { changes, entityType, entityId } = log;
+    const extraOrder = entityType === 'ServiceOrder' && entityId ? resolvedOrderInfo[entityId] : undefined;
+    const fallbackOsNum =
+      extraOrder?.osNumber ||
+      (entityType === 'ServiceOrder' && entityId && !entityId.startsWith('OS_') ? entityId : undefined);
+
+    const buildFallbackPrefix = () => {
+      const parts: string[] = [];
+      if (fallbackOsNum) parts.push(`Nº O.S.: #${String(fallbackOsNum).replace(/^#/, '')}`);
+      if (extraOrder?.clientName) parts.push(`Cliente: ${extraOrder.clientName}`);
+      return parts.join(' | ');
+    };
+
+    if (!changes) {
+      const prefix = buildFallbackPrefix();
+      return prefix || 'Sem detalhes informados';
+    }
+    if (typeof changes === 'string') {
+      const prefix = buildFallbackPrefix();
+      return prefix && !changes.includes('#') ? `${prefix} | ${changes}` : changes;
+    }
+    if (changes.message) {
+      const hasOsInMsg = typeof changes.message === 'string' && changes.message.includes('#');
+      const prefix = !hasOsInMsg ? buildFallbackPrefix() : '';
+      return prefix ? `${prefix} | ${changes.message}` : changes.message;
+    }
+
+    // Se for objeto estruturado de auditoria
+    const entries = Object.entries(changes)
+      .filter(([key, val]) => !IGNORED_FIELDS.has(key) && val !== undefined && val !== null && val !== '')
+      .map(([key, value]) => {
+        const label = FIELD_LABELS[key] || key;
+        const displayValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
+        return { key, label, displayValue };
+      });
+
+    const hasOsField = entries.some((e) => e.key === 'osNumber');
+    const prefix = !hasOsField ? buildFallbackPrefix() : '';
+
+    if (entries.length === 0) return prefix || 'Atualização registrada';
+
+    const formatted = entries.map(e => `${e.label}: ${e.displayValue}`).join(' | ');
+    return prefix ? `${prefix} | ${formatted}` : formatted;
   };
 
   const filteredLogs = useMemo(() => {
@@ -117,33 +204,15 @@ export default function HistoryView() {
         const entityMatch = (ENTITY_LABELS[log.entityType] || log.entityType || '').toLowerCase().includes(term);
         const actionMatch = (ACTION_LABELS[log.action] || log.action || '').toLowerCase().includes(term);
         const changesStr = typeof log.changes === 'object' ? JSON.stringify(log.changes).toLowerCase() : String(log.changes || '').toLowerCase();
-        const changesMatch = changesStr.includes(term);
+        const formattedStr = formatChanges(log).toLowerCase();
+        const changesMatch = changesStr.includes(term) || formattedStr.includes(term);
 
         return userMatch || entityMatch || actionMatch || changesMatch;
       }
 
       return true;
     });
-  }, [logs, selectedCategory, searchTerm]);
-
-  const formatChanges = (changes: any) => {
-    if (!changes) return 'Sem detalhes informados';
-    if (typeof changes === 'string') return changes;
-    if (changes.message) return changes.message;
-
-    // Se for objeto estruturado de auditoria
-    const entries = Object.entries(changes)
-      .filter(([key, val]) => !IGNORED_FIELDS.has(key) && val !== undefined && val !== null && val !== '')
-      .map(([key, value]) => {
-        const label = FIELD_LABELS[key] || key;
-        const displayValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
-        return { label, displayValue };
-      });
-
-    if (entries.length === 0) return 'Atualização registrada';
-
-    return entries.map(e => `${e.label}: ${e.displayValue}`).join(' | ');
-  };
+  }, [logs, resolvedOrderInfo, selectedCategory, searchTerm]);
 
   const getActionColor = (action: string) => {
     switch (action) {
@@ -343,7 +412,7 @@ export default function HistoryView() {
                         <div className="flex items-center gap-2 group relative">
                           <Info className="w-3.5 h-3.5 text-gray-300 group-hover:text-blue-500 transition-colors shrink-0" />
                           <p className="text-xs text-gray-600 font-medium leading-relaxed">
-                            {formatChanges(log.changes)}
+                            {formatChanges(log)}
                           </p>
                         </div>
                       </td>

@@ -4,7 +4,7 @@ import {
   FileText, Plus, Search, Filter, Edit, Edit3, Trash2, Printer, 
   X, Save, Calendar, User, Building, MapPin, Wind, 
   AlertCircle, AlertTriangle, DollarSign, Image as ImageIcon, CheckCircle2, Check,
-  Trash, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ListPlus, Receipt, Eye, TrendingUp, BarChart2, PieChart as PieChartIcon, Download, Sparkles, FileSpreadsheet,
+  Trash, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ListPlus, Receipt, Eye, EyeOff, TrendingUp, BarChart2, PieChart as PieChartIcon, Download, Sparkles, FileSpreadsheet,
   Wrench, RotateCcw, XCircle, Ban, Folder, Lock, Unlock, ClipboardCheck, Inbox, Clock, Send, ArrowRight, Zap,
   Maximize2, Minimize2, Smartphone, Layers, Droplets, Loader2, FileCheck2
 } from 'lucide-react';
@@ -6067,6 +6067,7 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
   };
 
   const [isReportPrintOpen, setIsReportPrintOpen] = useState(false);
+  const [hideReportValues, setHideReportValues] = useState(false);
 
   // --- ESTADOS E FUNÇÕES DE IMPRESSÃO EM LOTE DE O.S. (ARQUIVO ÚNICO) ---
   interface BatchPrintOrderEntry {
@@ -12145,12 +12146,27 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
           <div className="print-modal-card bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-5xl w-full flex flex-col max-h-[95vh] print:border-none print:shadow-none print:rounded-none print:max-w-none print:max-h-none print:w-full print:h-auto print:m-0 print:p-0 print:block">
             {/* Header de Controle */}
             <div className="border-b border-slate-100 p-4 bg-slate-50 no-print print:hidden print-hide space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Printer className="w-5 h-5 text-blue-600" />
                   <span className="text-sm font-black text-slate-800 uppercase tracking-widest">Pré-visualização do Relatório (A4)</span>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={hideReportValues}
+                    onClick={() => setHideReportValues((prev) => !prev)}
+                    title="Oculta todos os valores financeiros do resumo e da tabela para entrega ao técnico"
+                    className={cn(
+                      'text-xs font-black uppercase tracking-wider py-2 px-3.5 rounded-lg transition-all border flex items-center gap-1.5 cursor-pointer',
+                      hideReportValues
+                        ? 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100 shadow-2xs'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                    )}
+                  >
+                    {hideReportValues ? <EyeOff className="w-4 h-4 text-amber-600" /> : <Eye className="w-4 h-4 text-slate-400" />}
+                    <span>{hideReportValues ? 'Valores Ocultos (Técnico)' : 'Ocultar Valores'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => executePrint('report')}
@@ -12262,31 +12278,40 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                   </div>
 
                   {/* Estatísticas / KPIs */}
-                  <div className="grid grid-cols-4 gap-3 print:gap-2">
-                    <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
-                      <span className="text-[8px] font-black uppercase text-slate-500 block">Total de O.S.</span>
-                      <span className="text-sm font-black text-slate-800">{reportFilteredOrders.length}</span>
-                    </div>
-                    <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
-                      <span className="text-[8px] font-black uppercase text-slate-500 block">Valor Faturado</span>
-                      <span className="text-sm font-black text-emerald-700">
-                        R$ {reportFilteredOrders.reduce((sum, o) => sum + (o.totalValue || 0), 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                  {hideReportValues ? (
+                    <div className="border border-slate-300 px-3 py-2 print:py-1.5 rounded-sm bg-slate-50 flex items-center justify-between">
+                      <span className="text-[8.5px] font-black uppercase text-slate-600 tracking-wide">
+                        Total de Ordens de Serviço no Relatório
                       </span>
+                      <span className="text-sm font-black text-slate-900">{reportFilteredOrders.length}</span>
                     </div>
-                    <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
-                      <span className="text-[8px] font-black uppercase text-slate-500 block">Ticket Médio</span>
-                      <span className="text-sm font-black text-slate-800">
-                        R$ {(reportFilteredOrders.length ? (reportFilteredOrders.reduce((sum, o) => sum + (o.totalValue || 0), 0) / reportFilteredOrders.length) : 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                      </span>
+                  ) : (
+                    <div className="grid grid-cols-4 gap-3 print:gap-2">
+                      <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
+                        <span className="text-[8px] font-black uppercase text-slate-500 block">Total de O.S.</span>
+                        <span className="text-sm font-black text-slate-800">{reportFilteredOrders.length}</span>
+                      </div>
+                      <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
+                        <span className="text-[8px] font-black uppercase text-slate-500 block">Valor Faturado</span>
+                        <span className="text-sm font-black text-emerald-700">
+                          R$ {reportFilteredOrders.reduce((sum, o) => sum + (o.totalValue || 0), 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                      <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
+                        <span className="text-[8px] font-black uppercase text-slate-500 block">Ticket Médio</span>
+                        <span className="text-sm font-black text-slate-800">
+                          R$ {(reportFilteredOrders.length ? (reportFilteredOrders.reduce((sum, o) => sum + (o.totalValue || 0), 0) / reportFilteredOrders.length) : 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                        </span>
+                      </div>
+                      <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
+                        <span className="text-[8px] font-black uppercase text-slate-500 block">Serviços / Produtos</span>
+                        <span className="text-[8.5px] font-bold text-slate-700 block leading-tight">
+                          S: R$ {reportFilteredOrders.reduce((sum, o) => sum + (o.services ? o.services.reduce((sSum, s) => sSum + (s.totalValue || 0), 0) : 0), 0).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}<br/>
+                          P: R$ {reportFilteredOrders.reduce((sum, o) => sum + (o.products ? o.products.reduce((pSum, p) => pSum + (p.totalValue || 0), 0) : 0), 0).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
+                        </span>
+                      </div>
                     </div>
-                    <div className="border border-slate-300 p-2 print:p-1.5 rounded-sm bg-slate-50 text-center">
-                      <span className="text-[8px] font-black uppercase text-slate-500 block">Serviços / Produtos</span>
-                      <span className="text-[8.5px] font-bold text-slate-700 block leading-tight">
-                        S: R$ {reportFilteredOrders.reduce((sum, o) => sum + (o.services ? o.services.reduce((sSum, s) => sSum + (s.totalValue || 0), 0) : 0), 0).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}<br/>
-                        P: R$ {reportFilteredOrders.reduce((sum, o) => sum + (o.products ? o.products.reduce((pSum, p) => pSum + (p.totalValue || 0), 0) : 0), 0).toLocaleString('pt-BR', { maximumFractionDigits: 0 })}
-                      </span>
-                    </div>
-                  </div>
+                  )}
 
                   {/* Listagem de O.S. */}
                   <div className="space-y-1.5">
@@ -12294,12 +12319,14 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                     <table className="w-full text-[8.5px] border-collapse table-fixed leading-tight">
                       <thead>
                         <tr className="bg-slate-100 text-left font-bold border-b border-slate-300">
-                          <th className="p-1 px-0.5 border border-slate-300 w-[4.5%] text-center whitespace-nowrap">O.S.</th>
-                          <th className="p-1 border border-slate-300 w-[20.5%]">Endereço</th>
-                          <th className="p-1 px-0.5 border border-slate-300 w-[5.5%] text-center whitespace-nowrap">Data</th>
-                          <th className="p-1 border border-slate-300 w-[52%]">Solução</th>
-                          <th className="p-1 border border-slate-300 w-[9%] text-center whitespace-nowrap">Status</th>
-                          <th className="p-1 border border-slate-300 w-[8.5%] text-right whitespace-nowrap">Total</th>
+                          <th className={cn('p-1 px-0.5 border border-slate-300 text-center whitespace-nowrap', hideReportValues ? 'w-[5.5%]' : 'w-[4.5%]')}>O.S.</th>
+                          <th className={cn('p-1 border border-slate-300', hideReportValues ? 'w-[22%]' : 'w-[20.5%]')}>Endereço</th>
+                          <th className={cn('p-1 px-0.5 border border-slate-300 text-center whitespace-nowrap', hideReportValues ? 'w-[7%]' : 'w-[5.5%]')}>Data</th>
+                          <th className={cn('p-1 border border-slate-300', hideReportValues ? 'w-[54%]' : 'w-[52%]')}>Solução</th>
+                          <th className={cn('p-1 border border-slate-300 text-center whitespace-nowrap', hideReportValues ? 'w-[11.5%]' : 'w-[9%]')}>Status</th>
+                          {!hideReportValues && (
+                            <th className="p-1 border border-slate-300 w-[8.5%] text-right whitespace-nowrap">Total</th>
+                          )}
                         </tr>
                       </thead>
                       <tbody>
@@ -12321,9 +12348,11 @@ export default function ServiceOrdersView({ managerClientId, userRole, userProfi
                               <td className="p-1 border border-slate-300 text-center font-bold whitespace-nowrap align-top">
                                 {getStatusLabel(o.status).toUpperCase()}
                               </td>
-                              <td className="p-1 border border-slate-300 text-right font-bold whitespace-nowrap align-top">
-                                R$ {(Number(o.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-                              </td>
+                              {!hideReportValues && (
+                                <td className="p-1 border border-slate-300 text-right font-bold whitespace-nowrap align-top">
+                                  R$ {(Number(o.totalValue) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                                </td>
+                              )}
                             </tr>
                           );
                         })}

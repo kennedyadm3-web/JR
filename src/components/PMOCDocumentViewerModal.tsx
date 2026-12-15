@@ -358,12 +358,16 @@ export function PMOCDocumentViewerModal({
                     </td>
                   </tr>
                 ) : (
-                  equipments
-                    .sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }))
+                  [...equipments]
+                    .sort((a, b) =>
+                      (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }) ||
+                      (a.sector || '').localeCompare(b.sector || '', 'pt-BR', { sensitivity: 'base' }) ||
+                      (a.id || '').localeCompare(b.id || '')
+                    )
                     .map((eq, index) => {
                       const found = existingChecklist.find(item => item && item.equipmentId === eq.id);
-                      const isChecked = found ? found.checked : false;
-                      const isSkipped = found ? found.skipped : false;
+                      const isChecked = found ? !!found.checked && !found.skipped && !found.requestedRemoval : false;
+                      const isSkipped = found ? !!found.skipped && !found.requestedRemoval : false;
                       
                       let obsValue = '';
                       if (found) {
@@ -382,14 +386,19 @@ export function PMOCDocumentViewerModal({
                       }
 
                       let statusText = '';
-                      const itemDate = found?.checkedAt 
-                        ? formatDateSafe(found.checkedAt, 'dd/MM/yyyy') 
-                        : (record.executionDate ? formatDateSafe(record.executionDate, 'dd/MM/yyyy') : format(new Date(), 'dd/MM/yyyy'));
+                      const effectiveTimestamp =
+                        found?.checkedAt ||
+                        record.completionDate ||
+                        record.clientSignatureDate ||
+                        record.executionDate;
+                      const itemDate = effectiveTimestamp
+                        ? formatDateSafe(effectiveTimestamp, 'dd/MM/yyyy')
+                        : format(new Date(), 'dd/MM/yyyy');
 
-                      if (isChecked && !isSkipped) {
+                      if (isChecked) {
                         let timeText = '';
-                        if (found?.checkedAt) {
-                          const formattedTime = formatDateSafe(found.checkedAt, 'HH:mm');
+                        if (effectiveTimestamp && (effectiveTimestamp.includes('T') || effectiveTimestamp.includes(':'))) {
+                          const formattedTime = formatDateSafe(effectiveTimestamp, 'HH:mm');
                           if (formattedTime) {
                             timeText = ' ' + formattedTime;
                           }
@@ -402,7 +411,7 @@ export function PMOCDocumentViewerModal({
 
                       return (
                         <tr key={eq.id} className="border-b border-black" style={{ pageBreakInside: 'avoid', breakInside: 'avoid' }}>
-                          <td className="p-1 border-r border-black text-center font-bold">{eq.label || index + 1}</td>
+                          <td className="p-1 border-r border-black text-center font-bold">{String(index + 1).padStart(2, '0')}</td>
                           <td className="p-1 border-r border-black uppercase font-semibold">{eq.sector || '-'}</td>
                           <td className="p-1 border-r border-black uppercase">{eq.name || '-'}</td>
                           <td className="p-1 border-r border-black uppercase">{eq.brand || '-'}</td>

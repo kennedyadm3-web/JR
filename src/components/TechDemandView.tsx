@@ -2016,9 +2016,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
   const activeApprovalRecord = useMemo(() => {
     if (!selectedApprovalRecordId) return null;
     return (records || []).find(r => r.id === selectedApprovalRecordId) 
+      || (livePreCompletedRecords || []).find(r => r.id === selectedApprovalRecordId)
       || (recentApprovedRecords || []).find(r => r.id === selectedApprovalRecordId) 
       || null;
-  }, [records, recentApprovedRecords, selectedApprovalRecordId]);
+  }, [records, livePreCompletedRecords, recentApprovedRecords, selectedApprovalRecordId]);
 
   // Auto-recuperação e persistência inteligente de horários para registros pré-concluídos com assinatura
   useEffect(() => {
@@ -2063,25 +2064,74 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
       dataService.getRecordById(activeApprovalRecord.id).then(fullRec => {
         if (fullRec) {
           setRecords(prev => prev.map(r => r.id === fullRec.id ? fullRec : r));
+          setLivePreCompletedRecords(prev => prev.map(r => r.id === fullRec.id ? fullRec : r));
           setRecentApprovedRecords(prev => prev.map(r => r.id === fullRec.id ? fullRec : r));
         }
       }).catch(() => {});
     }
   }, [activeApprovalRecord?.addressId, activeApprovalRecord?.id]);
 
+  const resolveTechCompletionTimestampForRecord = (record: MaintenanceRecord): string => {
+    const existingCheckedItem = (record.checklist || []).find(
+      item => item && item.checked && !item.skipped && item.checkedAt
+    );
+    if (existingCheckedItem?.checkedAt) return existingCheckedItem.checkedAt;
+    const { completionDate: resolvedComp, clientSignatureDate: resolvedSig } = getRecordTimestamps(record);
+    if (record.completionDate && record.completionDate.includes('T')) return record.completionDate;
+    if (resolvedComp && resolvedComp.includes('T')) return resolvedComp;
+    if (record.clientSignatureDate && record.clientSignatureDate.includes('T')) return record.clientSignatureDate;
+    if (resolvedSig && resolvedSig.includes('T')) return resolvedSig;
+    if (record.executionDate) return record.executionDate;
+    return new Date().toISOString();
+  };
+
+  const buildCompletedChecklistAnswersForRecord = (
+    record: MaintenanceRecord,
+    existingAnswers?: Record<string, boolean>
+  ): Record<string, boolean> => {
+    if (existingAnswers && Object.keys(existingAnswers).length > 0 && Object.values(existingAnswers).some(Boolean)) {
+      return existingAnswers;
+    }
+    const addr = addresses.find(a => a && a.id === record.addressId);
+    const client = addr ? clients.find(c => c && c.id === addr.clientId) : null;
+    const tasks = client?.preventiveChecklist && client.preventiveChecklist.length > 0
+      ? client.preventiveChecklist
+      : [
+          'Limpeza dos filtros de ar',
+          'Verificação do dreno e dreno de bandeja',
+          'Verificação de ruídos e vibrações',
+          'Verificação da carga de fluido refrigerante',
+          'Medição de corrente e tensão elétrica',
+          'Reaperto das conexões elétricas',
+          'Limpeza das serpentinas (evaporadora/condensadora)'
+        ];
+    const answers: Record<string, boolean> = {};
+    tasks.forEach(task => {
+      answers[task] = true;
+    });
+    return answers;
+  };
+
   // Toggle checklist status for equipment in the active approval record
   const handleToggleApprovalMachine = async (record: MaintenanceRecord, eqId: string) => {
     const currentChecklist = record.checklist || [];
     const foundIndex = currentChecklist.findIndex(item => item && item.equipmentId === eqId);
     let updatedChecklist = [...currentChecklist];
+    const techTimestamp = resolveTechCompletionTimestampForRecord(record);
 
     if (foundIndex !== -1) {
       const currentItem = currentChecklist[foundIndex];
-      const willBeChecked = !currentItem.checked;
+      const wasEffectivelyChecked = !!currentItem.checked && !currentItem.skipped && !currentItem.requestedRemoval;
+      const willBeChecked = !wasEffectivelyChecked;
       updatedChecklist[foundIndex] = {
         ...currentItem,
         checked: willBeChecked,
         skipped: false,
+        justification: willBeChecked ? '' : currentItem.justification,
+        checkedAt: willBeChecked ? (currentItem.checkedAt || techTimestamp) : currentItem.checkedAt,
+        checklistAnswers: willBeChecked
+          ? buildCompletedChecklistAnswersForRecord(record, currentItem.checklistAnswers)
+          : (currentItem.checklistAnswers || {}),
         requestedRemoval: willBeChecked ? false : currentItem.requestedRemoval,
         removalReason: willBeChecked ? undefined : currentItem.removalReason,
         requestedRemovalAt: willBeChecked ? undefined : currentItem.requestedRemovalAt,
@@ -2091,8 +2141,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
         equipmentId: eqId,
         checked: true,
         skipped: false,
+        justification: '',
+        checkedAt: techTimestamp,
         notes: '',
-        checklistAnswers: {}
+        checklistAnswers: buildCompletedChecklistAnswersForRecord(record)
       });
     }
 
@@ -2103,9 +2155,11 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
     const totalEqs = addressEquips.length > 0 ? addressEquips.length : (liveAddrObj?.totalMachines || 0);
 
     const isAllChecked = totalEqs > 0 && executedCount >= totalEqs;
-    const newStatus = isAllChecked
-      ? (record.adminApproved ? MaintenanceStatus.COMPLETED : MaintenanceStatus.PRE_COMPLETED)
-      : MaintenanceStatus.PENDING;
+    // Preserva PRE_COMPLETED / COMPLETED durante edição no painel administrativo para o atendimento não sumir da fila
+    const keepWorkflowStatus = record.status === MaintenanceStatus.PRE_COMPLETED || record.status === MaintenanceStatus.COMPLETED || record.adminApproved;
+    const newStatus = keepWorkflowStatus
+      ? (record.adminApproved || record.status === MaintenanceStatus.COMPLETED ? MaintenanceStatus.COMPLETED : MaintenanceStatus.PRE_COMPLETED)
+      : (isAllChecked ? MaintenanceStatus.PRE_COMPLETED : MaintenanceStatus.PENDING);
 
     const updates: Partial<MaintenanceRecord> = {
       checklist: updatedChecklist,
@@ -2117,8 +2171,13 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
       updates.completionDate = undefined;
     }
 
-    // Optimistic update: Update React state immediately for instant checkbox feedback
-    setRecords(prev => prev.map(r => r.id === record.id ? { ...r, ...updates } : r));
+    // Optimistic update: atualiza todas as listas locais imediatamente para pré-visualização e impressão
+    const applyLocalUpdate = (r: MaintenanceRecord) => r.id === record.id ? { ...r, ...updates } : r;
+    setRecords(prev => prev.map(applyLocalUpdate));
+    setLivePreCompletedRecords(prev => prev.map(applyLocalUpdate));
+    setRecentApprovedRecords(prev => prev.map(applyLocalUpdate));
+    setPreviewApprovalRecord(prev => prev && prev.id === record.id ? { ...prev, ...updates } : prev);
+    setIsPrintingChecklist(prev => prev && prev.id === record.id ? { ...prev, ...updates } : prev);
 
     try {
       await dataService.upsertRecord({ ...record, ...updates });
@@ -2132,6 +2191,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
     const recAddrId = String(record.addressId || '').trim();
     const addressEquips = equipments.filter(eq => eq && String(eq.addressId || '').trim() === recAddrId && eq.status !== 'deactivated' && eq.active !== false && !eq.isDeactivated);
     const currentChecklist = record.checklist || [];
+    const techTimestamp = resolveTechCompletionTimestampForRecord(record);
     
     const updatedChecklist: EquipmentChecklistItem[] = addressEquips.map(eq => {
       const existing = currentChecklist.find(item => item && item.equipmentId === eq.id);
@@ -2140,6 +2200,11 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
           ...existing,
           checked: targetChecked,
           skipped: false,
+          justification: targetChecked ? '' : existing.justification,
+          checkedAt: targetChecked ? (existing.checkedAt || techTimestamp) : existing.checkedAt,
+          checklistAnswers: targetChecked
+            ? buildCompletedChecklistAnswersForRecord(record, existing.checklistAnswers)
+            : (existing.checklistAnswers || {}),
           requestedRemoval: targetChecked ? false : existing.requestedRemoval,
           removalReason: targetChecked ? undefined : existing.removalReason,
           requestedRemovalAt: targetChecked ? undefined : existing.requestedRemovalAt,
@@ -2149,8 +2214,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
         equipmentId: eq.id,
         checked: targetChecked,
         skipped: false,
+        justification: '',
+        checkedAt: targetChecked ? techTimestamp : undefined,
         notes: '',
-        checklistAnswers: {},
+        checklistAnswers: targetChecked ? buildCompletedChecklistAnswersForRecord(record) : {},
         requestedRemoval: false
       };
     });
@@ -2160,9 +2227,10 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
     const totalEqs = addressEquips.length > 0 ? addressEquips.length : (liveAddrObj2?.totalMachines || 0);
 
     const isAllChecked = targetChecked && totalEqs > 0 && executedCount >= totalEqs;
-    const newStatus = isAllChecked
-      ? (record.adminApproved ? MaintenanceStatus.COMPLETED : MaintenanceStatus.PRE_COMPLETED)
-      : MaintenanceStatus.PENDING;
+    const keepWorkflowStatus = record.status === MaintenanceStatus.PRE_COMPLETED || record.status === MaintenanceStatus.COMPLETED || record.adminApproved;
+    const newStatus = keepWorkflowStatus
+      ? (record.adminApproved || record.status === MaintenanceStatus.COMPLETED ? MaintenanceStatus.COMPLETED : MaintenanceStatus.PRE_COMPLETED)
+      : (isAllChecked ? MaintenanceStatus.PRE_COMPLETED : MaintenanceStatus.PENDING);
 
     const updates: Partial<MaintenanceRecord> = {
       checklist: updatedChecklist,
@@ -2174,8 +2242,13 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
       updates.completionDate = undefined;
     }
 
-    // Optimistic update
-    setRecords(prev => prev.map(r => r.id === record.id ? { ...r, ...updates } : r));
+    // Optimistic update em todas as listas locais
+    const applyLocalUpdate = (r: MaintenanceRecord) => r.id === record.id ? { ...r, ...updates } : r;
+    setRecords(prev => prev.map(applyLocalUpdate));
+    setLivePreCompletedRecords(prev => prev.map(applyLocalUpdate));
+    setRecentApprovedRecords(prev => prev.map(applyLocalUpdate));
+    setPreviewApprovalRecord(prev => prev && prev.id === record.id ? { ...prev, ...updates } : prev);
+    setIsPrintingChecklist(prev => prev && prev.id === record.id ? { ...prev, ...updates } : prev);
 
     try {
       await dataService.upsertRecord({ ...record, ...updates });
@@ -2405,20 +2478,27 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
           initialAnswers[task] = true;
         });
 
+        const techTimestamp = resolveTechCompletionTimestampForRecord(record);
         const updatedChecklist = [
           ...(record.checklist || []),
           {
             equipmentId: newEqId,
             checked: true,
             skipped: false,
-            notes: 'Adicionado via administrativo na aprovação',
+            justification: '',
+            checkedAt: techTimestamp,
+            notes: '',
             checklistAnswers: initialAnswers,
             photos: []
           }
         ];
 
-        await dataService.upsertRecord({ ...record, checklist: updatedChecklist });
-        setRecords(prev => prev.map(r => r.id === record.id ? { ...r, checklist: updatedChecklist } : r));
+        const executedCount = updatedChecklist.filter(item => item && item.checked && !item.skipped && !item.requestedRemoval).length;
+        await dataService.upsertRecord({ ...record, checklist: updatedChecklist, executedQuantity: executedCount });
+        const applyAddUpdate = (r: MaintenanceRecord) => r.id === record.id ? { ...r, checklist: updatedChecklist, executedQuantity: executedCount } : r;
+        setRecords(prev => prev.map(applyAddUpdate));
+        setLivePreCompletedRecords(prev => prev.map(applyAddUpdate));
+        setRecentApprovedRecords(prev => prev.map(applyAddUpdate));
 
         setNewEqLabel('');
         setNewEqSector('');
@@ -2775,20 +2855,55 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
         }
       }
 
-      // Homologar/aprovar qualquer máquina pendente de aprovação deste endereço
-      const pendingEquipsAtAddress = equipments.filter(eq => eq && eq.addressId === record.addressId && eq.isPendingApproval);
-      if (pendingEquipsAtAddress.length > 0) {
-        for (const eq of pendingEquipsAtAddress) {
+      // Homologar/aprovar máquinas pendentes e normalizar numeração sequencial caso haja etiquetas repetidas (ex: 01, 01, 02, 02)
+      const activeAddressEquipsSorted = equipments
+        .filter(eq => eq && eq.addressId === record.addressId && eq.status !== 'deactivated' && eq.active !== false && !eq.isDeactivated)
+        .sort((a, b) =>
+          (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }) ||
+          (a.sector || '').localeCompare(b.sector || '', 'pt-BR', { sensitivity: 'base' }) ||
+          (a.id || '').localeCompare(b.id || '')
+        );
+      const seenLabels = new Set<string>();
+      const hasDuplicateOrMissingLabel = activeAddressEquipsSorted.some(eq => {
+        const norm = (eq.label || '').trim().replace(/^0+/, '') || '';
+        if (!norm || seenLabels.has(norm)) return true;
+        seenLabels.add(norm);
+        return false;
+      });
+
+      const normalizedLabelsById = new Map<string, string>();
+      if (hasDuplicateOrMissingLabel) {
+        activeAddressEquipsSorted.forEach((eq, idx) => {
+          normalizedLabelsById.set(eq.id, String(idx + 1).padStart(2, '0'));
+        });
+      }
+
+      const equipsToUpdate = activeAddressEquipsSorted.filter(eq => {
+        const nextLabel = normalizedLabelsById.get(eq.id);
+        return eq.isPendingApproval || (nextLabel && eq.label !== nextLabel);
+      });
+
+      if (equipsToUpdate.length > 0) {
+        for (const eq of equipsToUpdate) {
+          const patch: Partial<Equipment> = {};
+          if (eq.isPendingApproval) patch.isPendingApproval = false;
+          const nextLabel = normalizedLabelsById.get(eq.id);
+          if (nextLabel && eq.label !== nextLabel) patch.label = nextLabel;
           try {
-            await dataService.updateEquipment(eq.id, { isPendingApproval: false });
+            await dataService.updateEquipment(eq.id, patch);
           } catch (e) {
-            console.error(`Erro ao homologar máquina ${eq.id}:`, e);
+            console.error(`Erro ao homologar/renumerar máquina ${eq.id}:`, e);
           }
         }
-        // Atualiza estado local de equipamentos
         setEquipments(prev => prev.map(eq => {
-          if (eq && eq.addressId === record.addressId && eq.isPendingApproval) {
-            return { ...eq, isPendingApproval: false };
+          if (!eq || eq.addressId !== record.addressId) return eq;
+          const nextLabel = normalizedLabelsById.get(eq.id);
+          if (eq.isPendingApproval || (nextLabel && eq.label !== nextLabel)) {
+            return {
+              ...eq,
+              isPendingApproval: false,
+              ...(nextLabel ? { label: nextLabel } : {})
+            };
           }
           return eq;
         }));
@@ -5372,7 +5487,13 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                   const record = activeApprovalRecord;
                   const address = addresses.find(a => a.id === record.addressId);
                   const client = address ? clients.find(c => c.id === address.clientId) : null;
-                  const addressEquips = equipments.filter(eq => eq && eq.addressId === record.addressId && eq.status !== 'deactivated' && eq.active !== false && !eq.isDeactivated);
+                  const addressEquips = equipments
+                    .filter(eq => eq && eq.addressId === record.addressId && eq.status !== 'deactivated' && eq.active !== false && !eq.isDeactivated)
+                    .sort((a, b) =>
+                      (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }) ||
+                      (a.sector || '').localeCompare(b.sector || '', 'pt-BR', { sensitivity: 'base' }) ||
+                      (a.id || '').localeCompare(b.id || '')
+                    );
 
                   return (
                     <div className="divide-y divide-slate-100">
@@ -6073,13 +6194,14 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100">
-                                {addressEquips.map((eq) => {
+                                {addressEquips.map((eq, eqIndex) => {
                                   const item = record.checklist?.find(ch => ch && ch.equipmentId === eq.id);
                                   const isChecked = item ? !!item.checked && !item.skipped && !item.requestedRemoval : false;
                                   const isSkipped = item ? !!item.skipped && !item.requestedRemoval : false;
                                   const isRemovalRequested = item ? !!item.requestedRemoval : false;
                                   const removalReason = item?.removalReason || 'Máquina descontinuada / não existe mais no local';
                                   const notesVal = item ? item.notes : '';
+                                  const sequentialOrder = String(eqIndex + 1).padStart(2, '0');
 
                                   return (
                                     <tr key={eq.id} className={cn("hover:bg-slate-50/40 transition-colors", !isChecked && "bg-slate-50/30 text-slate-500")}>
@@ -6094,11 +6216,18 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                                         />
                                       </td>
 
-                                      {/* LABEL */}
+                                      {/* ORDEM SEQUENCIAL / PATRIMÔNIO */}
                                       <td className="py-3 px-3 font-black text-slate-800">
-                                        <span className="bg-slate-100 border border-slate-200 px-2 py-0.5 rounded text-[11px] font-mono">
-                                          {eq.label || "-"}
-                                        </span>
+                                        <div className="flex flex-col items-start gap-0.5">
+                                          <span className="bg-slate-100 border border-slate-200 px-2 py-0.5 rounded text-[11px] font-mono">
+                                            {sequentialOrder}
+                                          </span>
+                                          {eq.patrimony && (
+                                            <span className="text-[9px] font-semibold text-slate-400 font-mono">
+                                              Pat: {eq.patrimony}
+                                            </span>
+                                          )}
+                                        </div>
                                       </td>
 
                                       {/* SECTOR */}
@@ -7197,12 +7326,16 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                   .filter(eq => eq && eq.addressId === isPrintingChecklist.addressId && eq.status !== 'deactivated' && eq.active !== false && !eq.isDeactivated)
                   .forEach(eq => { if (eq?.id && !map.has(eq.id)) map.set(eq.id, eq); });
                 return Array.from(map.values())
-                  .sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }))
+                  .sort((a, b) =>
+                    (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }) ||
+                    (a.sector || '').localeCompare(b.sector || '', 'pt-BR', { sensitivity: 'base' }) ||
+                    (a.id || '').localeCompare(b.id || '')
+                  )
                   .map((eq, index) => {
                   const existingChecklist = isPrintingChecklist.checklist || [];
                   const found = existingChecklist.find(item => item && item.equipmentId === eq.id);
-                  const isChecked = found ? found.checked : false;
-                  const isSkipped = found ? found.skipped : false;
+                  const isChecked = found ? !!found.checked && !found.skipped && !found.requestedRemoval : false;
+                  const isSkipped = found ? !!found.skipped && !found.requestedRemoval : false;
                   
                   let obsValue = '';
                   if (!isPrintingBlank && found) {
@@ -7221,15 +7354,23 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
                   }
                   
                   let statusText = '';
-                  const itemDate = found?.checkedAt 
-                    ? formatDateSafe(found.checkedAt, 'dd/MM/yyyy') 
-                    : (isPrintingChecklist.executionDate ? formatDateSafe(isPrintingChecklist.executionDate, 'dd/MM/yyyy') : format(new Date(), 'dd/MM/yyyy'));
+                  const { completionDate: recComp, clientSignatureDate: recSig } = getRecordTimestamps(isPrintingChecklist);
+                  const effectiveTimestamp =
+                    found?.checkedAt ||
+                    isPrintingChecklist.completionDate ||
+                    recComp ||
+                    isPrintingChecklist.clientSignatureDate ||
+                    recSig ||
+                    isPrintingChecklist.executionDate;
+                  const itemDate = effectiveTimestamp
+                    ? formatDateSafe(effectiveTimestamp, 'dd/MM/yyyy')
+                    : format(new Date(), 'dd/MM/yyyy');
                   
                   if (!isPrintingBlank) {
-                    if (isChecked && !isSkipped) {
+                    if (isChecked) {
                       let timeText = '';
-                      if (found?.checkedAt) {
-                        const formattedTime = formatDateSafe(found.checkedAt, 'HH:mm');
+                      if (effectiveTimestamp && (effectiveTimestamp.includes('T') || effectiveTimestamp.includes(':'))) {
+                        const formattedTime = formatDateSafe(effectiveTimestamp, 'HH:mm');
                         if (formattedTime) {
                           timeText = ' ' + formattedTime;
                         }
@@ -7243,7 +7384,7 @@ export default function TechDemandView({ userRole, managerClientId, userProfile 
 
                   return (
                     <tr key={eq.id} className="border-b border-black" style={{ pageBreakInside: 'avoid', breakInside: 'avoid' }}>
-                      <td className="p-1 border-r border-black text-center">{eq.label || index + 1}</td>
+                      <td className="p-1 border-r border-black text-center">{String(index + 1).padStart(2, '0')}</td>
                       <td className="p-1 border-r border-black uppercase">{eq.sector || '-'}</td>
                       <td className="p-1 border-r border-black uppercase">{eq.name || '-'}</td>
                       <td className="p-1 border-r border-black uppercase">{eq.brand || '-'}</td>

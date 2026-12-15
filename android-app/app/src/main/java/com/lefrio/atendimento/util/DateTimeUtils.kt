@@ -1,11 +1,130 @@
 package com.lefrio.atendimento.util
 
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
 object DateTimeUtils {
+
+    /**
+     * Prazo máximo (em dias anteriores a hoje) que os atendimentos permanecem
+     * armazenados na memória offline do aparelho.
+     */
+    const val OFFLINE_RETENTION_DAYS = 5
+
+    private val isoRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+    fun getTodayIsoDate(): String {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    }
+
+    fun isIsoDate(value: String?): Boolean {
+        if (value.isNullOrBlank()) return false
+        return isoRegex.matches(value.trim())
+    }
+
+    fun subtractDays(isoDate: String, days: Int): String {
+        return try {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val parsed = sdf.parse(isoDate.take(10)) ?: Date()
+            val cal = Calendar.getInstance().apply {
+                time = parsed
+                add(Calendar.DAY_OF_YEAR, -days)
+            }
+            sdf.format(cal.time)
+        } catch (_: Exception) {
+            isoDate.take(10)
+        }
+    }
+
+    /**
+     * Retorna a data mínima permitida na memória offline (hoje - 5 dias).
+     */
+    fun getMinOfflineRetentionDate(
+        todayIso: String = getTodayIsoDate(),
+        maxDaysBack: Int = OFFLINE_RETENTION_DAYS
+    ): String {
+        return subtractDays(todayIso, maxDaysBack)
+    }
+
+    /**
+     * Retorna todas as datas ISO da janela offline segura: [hoje, hoje-1, ..., hoje-5].
+     */
+    fun getOfflineRetentionDates(
+        todayIso: String = getTodayIsoDate(),
+        maxDaysBack: Int = OFFLINE_RETENTION_DAYS
+    ): List<String> {
+        return (0..maxDaysBack).map { offset -> subtractDays(todayIso, offset) }
+    }
+
+    /**
+     * Verifica se a data informada está dentro do limite seguro de retenção offline (hoje até 5 dias antes).
+     */
+    fun isWithinOfflineRetentionWindow(
+        isoDate: String,
+        todayIso: String = getTodayIsoDate(),
+        maxDaysBack: Int = OFFLINE_RETENTION_DAYS
+    ): Boolean {
+        val clean = isoDate.trim().take(10)
+        if (!isIsoDate(clean)) return false
+        val minDate = getMinOfflineRetentionDate(todayIso, maxDaysBack)
+        return clean >= minDate && clean <= todayIso
+    }
+
+    /**
+     * Converte data ISO "yyyy-MM-dd" em timestamp UTC meia-noite para uso com DatePicker / Calendar.
+     */
+    fun isoDateToCalendar(isoDate: String): Calendar {
+        val cal = Calendar.getInstance()
+        try {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val parsed = sdf.parse(isoDate.trim().take(10))
+            if (parsed != null) {
+                cal.time = parsed
+            }
+        } catch (_: Exception) {}
+        return cal
+    }
+
+    /**
+     * Formata data curta "dd/MM" para o botão discreto do calendário.
+     */
+    fun formatShortDate(dateStr: String?): String {
+        if (dateStr.isNullOrBlank()) return ""
+        val isoPart = dateStr.trim().take(10)
+        if (isIsoDate(isoPart)) {
+            val parts = isoPart.split("-")
+            return "${parts[2]}/${parts[1]}"
+        }
+        return formatDisplayDate(dateStr).take(5)
+    }
+
+    /**
+     * Formata rótulo amigável para chips rápidos do calendário (Hoje, Ontem, Seg 12/12).
+     */
+    fun formatFriendlyDayLabel(isoDate: String, todayIso: String = getTodayIsoDate()): String {
+        val clean = isoDate.trim().take(10)
+        if (clean == todayIso) return "Hoje"
+        if (clean == subtractDays(todayIso, 1)) return "Ontem"
+        return try {
+            val cal = isoDateToCalendar(clean)
+            val dayOfWeek = when (cal.get(Calendar.DAY_OF_WEEK)) {
+                Calendar.SUNDAY -> "Dom"
+                Calendar.MONDAY -> "Seg"
+                Calendar.TUESDAY -> "Ter"
+                Calendar.WEDNESDAY -> "Qua"
+                Calendar.THURSDAY -> "Qui"
+                Calendar.FRIDAY -> "Sex"
+                Calendar.SATURDAY -> "Sáb"
+                else -> ""
+            }
+            "$dayOfWeek ${formatShortDate(clean)}"
+        } catch (_: Exception) {
+            formatShortDate(clean)
+        }
+    }
 
     /**
      * Formata data e hora para exibição amigável: "24/10/2026 às 18:45"
